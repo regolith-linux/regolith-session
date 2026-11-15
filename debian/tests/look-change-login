@@ -74,6 +74,11 @@ else
     done
 fi
 export PATH="$AUTOPKGTEST_TMP/bin:$PATH"
+# Read and write Regolith's settings, as the session's clients do
+DCONF_PROFILE=$(bash -c '. /usr/lib/regolith/regolith-session-common.sh
+                         use_regolith_settings --outside-session
+                         echo "$DCONF_PROFILE"')
+export DCONF_PROFILE
 
 install_look() { # install_look <name>: the most recently installed look
     sleep 1
