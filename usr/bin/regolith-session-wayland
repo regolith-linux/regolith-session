@@ -4,6 +4,9 @@
 set -Eeu -o pipefail
 source /usr/lib/regolith/regolith-session-common.sh
 
+# The administrators' and the user's sway/env, with or without systemd
+load_session_environment sway
+
 # Check if NOTIFY_SOCKET is available. This is used as a
 # test to see if the session uses systemd
 if [ -z "${NOTIFY_SOCKET-}" ]; then
@@ -26,11 +29,11 @@ fi
 clear_wm_sockets    # SWAYSOCK and I3SOCK of an earlier session
 resolve_default_config_file
 
-reload_sway_resources # ~/.Xresources, ~/.config/regolith3/Xresources and the look, as 'regolith-look refresh' does
+reload_sway_resources # system resources, ~/.Xdefaults, ~/.Xresources, the look and the Regolith Xresources, as 'regolith-look refresh' does
 
 export _JAVA_AWT_WM_NONREPARENTING="${_JAVA_AWT_WM_NONREPARENTING:-1}"
 
-UPDATE_FLAG_DIR="$HOME/.config/regolith3/flags"
+# UPDATE_FLAG_DIR is in the user's directory, so a custom XDG_CONFIG_HOME has its own.
 # Configure the desktop settings from the look at the first session load, and
 # again once whenever the look in use is not the one applied last. Logins in
 # between keep the user's settings; 'regolith-look refresh' or

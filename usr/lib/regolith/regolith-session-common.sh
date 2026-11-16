@@ -1,18 +1,56 @@
 #!/bin/bash
 # This script contains common functions for Regolith session management
 
+# Settings come in layers, from the weakest to the strongest: the shipped
+# defaults (/etc/regolith and the looks in /usr/share/regolith-look), the
+# administrator directories <dir>/regolith3 of XDG_CONFIG_DIRS, and the user's
+# directory, $XDG_CONFIG_HOME/regolith3 or ~/.config/regolith3.
+
+# The user's directory. XDG_CONFIG_HOME counts only when it is absolute.
+if [[ "${XDG_CONFIG_HOME-}" == /* ]]; then
+    USER_CONFIG_DIR="${XDG_CONFIG_HOME%/}/regolith3"
+else
+    USER_CONFIG_DIR="$HOME/.config/regolith3"
+fi
+
+# The administrator directories, the most important first: <dir>/regolith3 for
+# every absolute entry of XDG_CONFIG_DIRS, each once, at its first position.
+# Without XDG_CONFIG_DIRS (unset or empty) that is /etc/xdg/regolith3.
+SYSTEM_CONFIG_DIRS=()
+resolve_system_config_dirs() {
+    local entry dir seen
+    local -a entries=()
+    SYSTEM_CONFIG_DIRS=()
+    IFS=: read -r -a entries <<< "${XDG_CONFIG_DIRS:-/etc/xdg}"
+    for entry in "${entries[@]}"; do
+        [[ "$entry" == /* ]] || continue
+        dir="${entry%/}/regolith3"
+        for seen in "${SYSTEM_CONFIG_DIRS[@]}"; do
+            [ "$seen" != "$dir" ] || continue 2
+        done
+        SYSTEM_CONFIG_DIRS+=("$dir")
+    done
+}
+resolve_system_config_dirs
+
+# A settings file counts only when it is a readable ordinary file, or a link
+# to one. Anything else in its place (a directory, a FIFO, a broken link, a
+# file the user cannot read) is taken as absent, without a message.
+is_settings_file() {
+    [ -f "$1" ] && [ -r "$1" ]
+}
+
 # File Locations - Optional User Overrides
-USER_XRESOURCE_OVERRIDE_FILE="$HOME/.config/regolith3/Xresources"
-USER_XRESOURCE_SEARCH_PATH="$HOME/.config/regolith3/Xresources.d"
+USER_XRESOURCE_OVERRIDE_FILE="$USER_CONFIG_DIR/Xresources"
+USER_XRESOURCE_SEARCH_PATH="$USER_CONFIG_DIR/Xresources.d"
 
 # File Locations - System Defaults
 DEFAULT_XRESOURCE_LOOK_PATH="/usr/share/regolith-look/default"
 
+# The window manager configurations, when no layer has its own (see
+# resolve_wm_config_file)
 DEFAULT_SYS_I3_CONFIG_FILE="/etc/regolith/i3/config"
-DEFAULT_USER_I3_CONFIG_FILE="$HOME/.config/regolith3/i3/config"
-
 DEFAULT_SYS_SWAY_CONFIG_FILE="/etc/regolith/sway/config"
-DEFAULT_USER_SWAY_CONFIG_FILE="$HOME/.config/regolith3/sway/config"
 
 # File Locations - Baseline
 BASELINE_XRESOURCE_FILE="$HOME/.Xresources"
@@ -27,11 +65,25 @@ SYSTEM_XRESOURCES="/etc/X11/Xresources"
 VENDOR_SYSTEM_XRESOURCES="/usr/etc/X11/Xresources"
 XINIT_SYSTEM_XRESOURCES="/etc/X11/xinit/.Xresources"
 
+# The directories a quoted #include falls back to, after the directory of the
+# including file, and the only ones an angle-bracket #include is looked for
+# in: the user's Xresources.d, then the administrators', the most important
+# first
+XRES_INCLUDE_DIRS=("$USER_XRESOURCE_SEARCH_PATH")
+for _dir in "${SYSTEM_CONFIG_DIRS[@]}"; do
+    XRES_INCLUDE_DIRS+=("$_dir/Xresources.d")
+done
+unset _dir
+
 # Regolith Look directories
 DEFAULT_LOOK_ROOT="/usr/share/regolith-look"
-USER_LOOK_ROOT="$HOME/.config/regolith3/looks"
+USER_LOOK_ROOT="$USER_CONFIG_DIR/looks"
 
-# File location - user scripts
+# The directory that marks an account's first login (see apply_look_at_login)
+UPDATE_FLAG_DIR="$USER_CONFIG_DIR/flags"
+
+# File location - user scripts. regolith-post-logout.service runs the script
+# from this path in a systemd-managed session.
 USER_POST_LOGOUT_SCRIPT_FILE="$HOME/.config/regolith3/logout"
 
 # File location - text scaling factor set from the user's Xft.dpi
@@ -112,21 +164,68 @@ clear_wm_sockets() {
     systemctl --user unset-environment I3SOCK SWAYSOCK 2>/dev/null || :
 }
 
+# Sets WM_CONFIG_FILE to the configuration of a window manager: the first
+# settings file of <user directory>/<wm>/config and <administrator
+# directory>/<wm>/config, the most important first, or the shipped one
+resolve_wm_config_file() { # resolve_wm_config_file <i3|sway> <shipped config>
+    local dir
+    for dir in "$USER_CONFIG_DIR" "${SYSTEM_CONFIG_DIRS[@]}"; do
+        if is_settings_file "$dir/$1/config"; then
+            WM_CONFIG_FILE="$dir/$1/config"
+            return 0
+        fi
+    done
+    WM_CONFIG_FILE="$2"
+}
+
 # Determine where the default i3 and sway config files are
 # Sets I3_CONFIG_FILE and SWAY_CONFIG_FILE
 resolve_default_config_file() {
-    if [ -e "$DEFAULT_USER_I3_CONFIG_FILE" ]; then
-        I3_CONFIG_FILE="$DEFAULT_USER_I3_CONFIG_FILE"
-    else
-        I3_CONFIG_FILE="$DEFAULT_SYS_I3_CONFIG_FILE"
+    resolve_wm_config_file i3 "$DEFAULT_SYS_I3_CONFIG_FILE"
+    I3_CONFIG_FILE="$WM_CONFIG_FILE"
+    resolve_wm_config_file sway "$DEFAULT_SYS_SWAY_CONFIG_FILE"
+    SWAY_CONFIG_FILE="$WM_CONFIG_FILE"
+}
+
+# The running window manager keeps the configuration file it started with
+# (i3 restarts and sway reloads with the same path): a file created since then
+# in a stronger layer takes effect at the next start. Fails when the window
+# manager reports a configuration file that is no longer there: restarting i3
+# with it would end the session, and sway would refuse to reload. Succeeds
+# when the window manager can't be asked.
+wm_config_present() {
+    local ipc=i3-msg raw=() file
+    if [[ ${XDG_SESSION_TYPE-} == "wayland" ]]; then
+        ipc=swaymsg
+        raw=(-r) # JSON, as i3-msg prints it
     fi
-    
-    # To be changed with sway config locations
-    if [ -f "$DEFAULT_USER_SWAY_CONFIG_FILE" ]; then
-        SWAY_CONFIG_FILE="$DEFAULT_USER_SWAY_CONFIG_FILE"
-    else
-        SWAY_CONFIG_FILE="$DEFAULT_SYS_SWAY_CONFIG_FILE"
-    fi
+    # The path, unescaped from the JSON reply
+    file=$("$ipc" "${raw[@]}" -t get_version 2>/dev/null \
+        | sed -n 's/.*"loaded_config_file_name": *"\(\([^"\\]\|\\.\)*\)".*/\1/p' \
+        | sed 's/\\\(.\)/\1/g') || return 0
+    [ -z "$file" ] || is_settings_file "$file"
+}
+
+# Print the paths <dir>/<name> of the administrator directories, the weakest
+# first, and of the user's directory, one per line, whether they are there or
+# not
+layer_files() { # layer_files <name>
+    local i
+    for (( i = ${#SYSTEM_CONFIG_DIRS[@]} - 1; i >= 0; i-- )); do
+        printf '%s\n' "${SYSTEM_CONFIG_DIRS[i]}/$1"
+    done
+    printf '%s\n' "$USER_CONFIG_DIR/$1"
+}
+
+# Print the settings files <dir>/<name> of the administrator directories,
+# the weakest first, and of the user's directory, one per line
+layer_settings_files() { # layer_settings_files <name>
+    local file
+    while IFS= read -r file; do
+        if is_settings_file "$file"; then
+            printf '%s\n' "$file"
+        fi
+    done < <(layer_files "$1")
 }
 
 # The paths a command has already named on stderr as unusable, one per line
@@ -157,6 +256,19 @@ xres_file_readable() { # xres_file_readable <file>
     return 1
 }
 
+# Sets LAYER_XRESOURCE_FILES to the Xresources files of the administrators,
+# the weakest first, and the user's. Unlike other settings files, one that is
+# there but can't be read is named on stderr, as the other resource files are.
+resolve_layer_xres_files() {
+    local file
+    LAYER_XRESOURCE_FILES=()
+    while IFS= read -r file; do
+        if xres_file_readable "$file"; then
+            LAYER_XRESOURCE_FILES+=("$file")
+        fi
+    done < <(layer_files Xresources)
+}
+
 # Merge an X resource file into the store of a session, the X server's
 # resource database (xrdb) or trawl's (trawldb), if it can be read. A file
 # the tool or the preprocessor fails on does not stop the login either.
@@ -168,26 +280,147 @@ merge_res_file() { # merge_res_file <xrdb|trawldb> <file> <options>...
     "$tool" "$@" "$merge" "$file" || echo "Could not merge X resources from $file" >&2
 }
 
-merge_xres_file() { # merge_xres_file <file> <xrdb options>...
-    merge_res_file xrdb "$@"
+# Print an Xresources file preprocessed, or fail when it does not preprocess:
+# an include that cannot be found or read, or includes that chase each other
+# in a circle. A quoted #include is looked up next to the including file
+# first, then in the directories of -I options given, then in
+# XRES_INCLUDE_DIRS, and an angle-bracket one only in those directories. The
+# file and the directories are passed as arguments: xrdb and trawld would
+# hand them to the preprocessor on a command line split at spaces.
+preprocess_xres_file() { # preprocess_xres_file <file> [<cpp option>...]
+    local file=$1 dir include_args=()
+    shift
+    for dir in "${XRES_INCLUDE_DIRS[@]}"; do
+        include_args+=(-I "$dir")
+    done
+    "$XRES_CPP" -P -nostdinc "$@" "${include_args[@]}" "$file"
 }
 
-merge_trawlres_file() { # merge_trawlres_file <file> <trawldb options>...
-    merge_res_file trawldb "$@"
+# Sets XRDB_SYMBOLS to the symbols xrdb defines for the preprocessor
+# (SERVERHOST, WIDTH, COLOR and so on), as xrdb passes them: without the
+# shell quotes 'xrdb -symbols' prints around some values
+xrdb_symbols() {
+    local symbol
+    XRDB_SYMBOLS=()
+    while IFS= read -r symbol; do
+        if [[ "$symbol" =~ ^(-D[^=]+=)\"(.*)\"$ ]]; then
+            symbol="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+        fi
+        XRDB_SYMBOLS+=("$symbol")
+    done < <(xrdb -symbols 2>/dev/null)
+}
+
+# Preprocess and merge an Xresources file into the X resources, if it can be
+# read. xrdb merges whatever the preprocessor printed before it failed, so
+# preprocess here, with xrdb's symbols, and merge the file only when all of
+# it preprocessed. A file that does not preprocess or merge is named on
+# stderr and does not stop the login.
+xrdb_merge_file() { # xrdb_merge_file <file> [<cpp option>...]
+    local file=$1 resources
+    shift
+    xres_file_readable "$file" || return 0
+    xrdb_symbols
+    if resources=$(preprocess_xres_file "$file" "$@" "${XRDB_SYMBOLS[@]}") \
+       && printf '%s\n' "$resources" | xrdb -nocpp -merge; then
+        return 0
+    fi
+    echo "Could not merge X resources from $file" >&2
+}
+
+xrdb_merge_files() { # xrdb_merge_files <file>...
+    local file
+    for file in "$@"; do
+        xrdb_merge_file "$file"
+    done
+}
+
+# Preprocess and merge an Xresources file into trawl, as xrdb_merge_file does
+# into the X resources. trawld would run the preprocessor itself, in its own
+# environment: preprocess here instead and merge the result as it is. trawld
+# reads the result by its path, from the session's runtime directory, as
+# trawl_sway_cleanup does.
+trawl_merge_file() { # trawl_merge_file <file> [<cpp option>...]
+    local file=$1 out="$XDG_RUNTIME_DIR/trawl_merge.$$.tmp" merged=false
+    shift
+    xres_file_readable "$file" || return 0
+    if preprocess_xres_file "$file" "$@" > "$out" \
+       && trawldb --nocpp --merge "$out"; then
+        merged=true
+    fi
+    rm -f "$out"
+    $merged || echo "Could not merge X resources from $file" >&2
+}
+
+trawl_merge_files() { # trawl_merge_files <file>...
+    local file
+    for file in "$@"; do
+        trawl_merge_file "$file"
+    done
 }
 
 # Load default Xresources: ~/.Xdefaults, then ~/.Xresources, which wins.
 # #include <file> in them means a file in the home directory, as in the X
-# logins of openSUSE and others.
+# logins of openSUSE and others, then one in the Regolith Xresources.d
+# directories.
 load_standard_xres() {
-    merge_xres_file "$BASELINE_XDEFAULTS_FILE" -cpp "$XRES_CPP" -I"$HOME"
-    merge_xres_file "$BASELINE_XRESOURCE_FILE" -cpp "$XRES_CPP" -I"$HOME"
+    xrdb_merge_file "$BASELINE_XDEFAULTS_FILE" -I "$HOME"
+    xrdb_merge_file "$BASELINE_XRESOURCE_FILE" -I "$HOME"
 }
 
 # Load default Xresources into trawl, as load_standard_xres does into X
 load_standard_trawlres() {
-    merge_trawlres_file "$BASELINE_XDEFAULTS_FILE" --cpp "$XRES_CPP" -I "$HOME"
-    merge_trawlres_file "$BASELINE_XRESOURCE_FILE" --cpp "$XRES_CPP" -I "$HOME"
+    trawl_merge_file "$BASELINE_XDEFAULTS_FILE" -I "$HOME"
+    trawl_merge_file "$BASELINE_XRESOURCE_FILE" -I "$HOME"
+}
+
+# Print NAME=VALUE, each ending with a NUL, for the session environment files
+# <wm>/env of the administrators, the weakest first, then of the user. A line
+# holds NAME=VALUE, NAME a shell identifier; empty lines, lines starting with
+# '#' or ';' and any other line are skipped. A value of two or more
+# characters that opens and closes with the same single or double quote, and
+# holds no other one of that mark, sheds those two marks; any other value,
+# such as 'a' 'b', stays as written. Nothing is expanded or run.
+session_environment() { # session_environment <i3|sway>
+    local file line name value quote inner
+    while IFS= read -r file; do
+        while IFS= read -r line || [ -n "$line" ]; do
+            case $line in
+                '' | '#'* | ';'*) continue ;;
+                *=*) ;;
+                *) continue ;;
+            esac
+            name=${line%%=*}
+            value=${line#*=}
+            [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+            if [ "${#value}" -ge 2 ]; then
+                quote=${value:0:1}
+                inner=${value:1:${#value}-2}
+                if [[ ( "$quote" == \" || "$quote" == \' ) &&
+                      "${value: -1}" == "$quote" && "$inner" != *"$quote"* ]]; then
+                    value=$inner
+                fi
+            fi
+            printf '%s=%s\0' "$name" "$value"
+        done < "$file"
+    done < <(layer_settings_files "$1/env")
+}
+
+# Export the session environment files' variables, so that they reach the
+# window manager and everything it starts. Later files win, and all of them
+# win over the environment the session started with.
+load_session_environment() { # load_session_environment <i3|sway>
+    local assignment
+    local -a assignments=()
+    mapfile -d '' -t assignments < <(session_environment "$1" 2>/dev/null)
+    for assignment in "${assignments[@]}"; do
+        # A name the shell will not export (a read-only one such as UID) is
+        # passed over: exporting it would end this script, so try it in a
+        # subshell first. The argument is NAME=VALUE.
+        # shellcheck disable=SC2163
+        if (export -- "$assignment") 2>/dev/null; then
+            export -- "$assignment"
+        fi
+    done
 }
 
 # Change the quotes in workspace names from double to to single.
@@ -438,41 +671,43 @@ set_active_look_path() {
     ACTIVE_LOOK_PATH=$(realpath -m -s -- "${LOOK_STYLE_ROOT_FILE%/root}")
 }
 
-# 1. Load the Regolith Xresource override file if exists
-# 2. Load Regolith Look Xresource as defined in override or use default
-# 3. Re-merge Regolith Xresource override file if exists
-load_regolith_xres() {
-    # Checked once, so that an unreadable override file is named once
-    local override="$USER_XRESOURCE_OVERRIDE_FILE"
-    xres_file_readable "$override" || override=""
-
-    if [ -n "$override" ]; then
-        xrdb -cpp "$XRES_CPP" -I"$USER_XRESOURCE_SEARCH_PATH" -merge "$override" \
-            || echo "Could not merge X resources from $override" >&2
-    fi
-
+# Set LOOK_STYLE_ROOT_PATH to the look in use, from the resources merged so
+# far: the directory regolith.look.path names, when it holds a root file, or
+# else the most recently installed look. LOOK_STYLE_ROOT_FILE is its root.
+# The resource getter fails while the store holds no resources at all, as at
+# a login without a display manager and without any resource file.
+resolve_look_path() { # resolve_look_path <xrescat|trawlcat>
     resolve_default_look_path
 
-    # xrescat fails while the X server holds no resources at all, as at a
-    # login without a display manager and without any resource file
-    LOOK_STYLE_ROOT_PATH=$(xrescat regolith.look.path "$DEFAULT_XRESOURCE_LOOK_PATH" 2>/dev/null) \
-        || LOOK_STYLE_ROOT_PATH="$DEFAULT_XRESOURCE_LOOK_PATH"
+    LOOK_STYLE_ROOT_PATH=$("$1" regolith.look.path "$DEFAULT_XRESOURCE_LOOK_PATH" 2>/dev/null) \
+        || LOOK_STYLE_ROOT_PATH=""
 
-    if [ -d "$LOOK_STYLE_ROOT_PATH" ]; then
-        LOOK_STYLE_ROOT_FILE="$LOOK_STYLE_ROOT_PATH/root"
-    else 
-        LOOK_STYLE_ROOT_FILE="$DEFAULT_XRESOURCE_LOOK_PATH/root"
+    if [ -z "$LOOK_STYLE_ROOT_PATH" ] || ! is_settings_file "$LOOK_STYLE_ROOT_PATH/root"; then
+        LOOK_STYLE_ROOT_PATH="$DEFAULT_XRESOURCE_LOOK_PATH"
+    fi
+    LOOK_STYLE_ROOT_FILE="$LOOK_STYLE_ROOT_PATH/root"
+}
+
+# 1. Load the administrators' and the user's Xresources, the user's last
+# 2. Load the Regolith Look Xresource as they define it, or the default
+# 3. Re-merge the administrators' and the user's Xresources over the look
+load_regolith_xres() {
+    resolve_layer_xres_files
+
+    if [ "${#LAYER_XRESOURCE_FILES[@]}" -gt 0 ]; then
+        xrdb_merge_files "${LAYER_XRESOURCE_FILES[@]}"
     fi
 
+    resolve_look_path xrescat
+
     ACTIVE_LOOK_PATH=""
-    if [ -e "$LOOK_STYLE_ROOT_FILE" ]; then
-        xrdb -cpp "$XRES_CPP" -I"$USER_XRESOURCE_SEARCH_PATH" -merge "$LOOK_STYLE_ROOT_FILE"
+    if is_settings_file "$LOOK_STYLE_ROOT_FILE"; then
+        xrdb_merge_file "$LOOK_STYLE_ROOT_FILE"
         set_active_look_path
     fi #TODO: emit some dialog notifying user of invalid configuration on else
 
-    if [ -n "$override" ]; then
-        xrdb -cpp "$XRES_CPP" -I"$USER_XRESOURCE_SEARCH_PATH" -merge "$override" \
-            || echo "Could not merge X resources from $override" >&2
+    if [ "${#LAYER_XRESOURCE_FILES[@]}" -gt 0 ]; then
+        xrdb_merge_files "${LAYER_XRESOURCE_FILES[@]}"
     fi
 }
 
@@ -480,25 +715,42 @@ load_regolith_xres() {
 # org.gnome.desktop.interface text-scaling-factor, times the UI scale of GNOME
 # Flashback, over XSETTINGS, where GTK reads it, and writes the same value into
 # the X resources over the user's own. To keep an Xft.dpi set in ~/.Xdefaults,
-# ~/.Xresources or the Regolith Xresources working, set the text scaling factor
-# that makes gsd-xsettings publish that value. The system resources don't
-# count: they are the machine's defaults, not a choice of the user's. The
-# factor is recorded so that removing Xft.dpi later resets it, unless it was
-# changed elsewhere in the meantime.
+# ~/.Xresources or the administrators' or the user's Regolith Xresources
+# working, set the text scaling factor that makes gsd-xsettings publish that
+# value, and publish it in the X resources the same way, over a look's own
+# Xft.dpi. The system resources don't count: they are the machine's defaults,
+# not a choice of the user's. The factor is recorded so that removing Xft.dpi
+# later resets it, unless it was changed elsewhere in the meantime.
 apply_user_xft_dpi() {
-    command -v gsettings >/dev/null 2>&1 || return 0
-    local file value dpi="" current scale=1 factor home_include
-    # Later files win, as in the login path. The login has already named the
-    # files it could not read.
-    for file in "$BASELINE_XDEFAULTS_FILE" "$BASELINE_XRESOURCE_FILE" "$USER_XRESOURCE_OVERRIDE_FILE"; do
-        [ -f "$file" ] && [ -r "$file" ] || continue
+    local file resources value dpi="" current scale=1 factor home_include
+    xrdb_symbols
+    resolve_layer_xres_files
+    # Later files win, as in the login path. A value that is not a plain
+    # number is ignored, as is a file that does not preprocess. The login has
+    # already named the files it could not read.
+    for file in "$BASELINE_XDEFAULTS_FILE" "$BASELINE_XRESOURCE_FILE" "${LAYER_XRESOURCE_FILES[@]}"; do
+        is_settings_file "$file" || continue
         # The login looks up #include <file> of these two in the home directory
         home_include=()
-        [ "$file" = "$USER_XRESOURCE_OVERRIDE_FILE" ] || home_include=(-I"$HOME")
-        value=$(xrdb -n "${home_include[@]}" -I"$USER_XRESOURCE_SEARCH_PATH" -load "$file" 2>/dev/null \
+        case $file in
+            "$BASELINE_XDEFAULTS_FILE" | "$BASELINE_XRESOURCE_FILE") home_include=(-I "$HOME") ;;
+        esac
+        resources=$(preprocess_xres_file "$file" "${home_include[@]}" "${XRDB_SYMBOLS[@]}" 2>/dev/null) || continue
+        value=$(printf '%s\n' "$resources" | xrdb -n -nocpp -load 2>/dev/null \
                 | sed -n 's/^Xft\.dpi:[[:space:]]*//p' | tail -n 1) || true
-        [ -z "$value" ] || dpi=$value
+        case $value in
+            '') ;;
+            *[!0-9.]* | .* | *.*.*)
+                echo "Ignoring Xft.dpi: $value is not a number" >&2 ;;
+            *)
+                dpi=$value ;;
+        esac
     done
+    if [ -n "$dpi" ]; then
+        printf 'Xft.dpi: %s\n' "$dpi" | xrdb -nocpp -merge
+    fi
+
+    command -v gsettings >/dev/null 2>&1 || return 0
     current=$(gsettings get org.gnome.desktop.interface text-scaling-factor 2>/dev/null) || return 0
 
     if [ -z "$dpi" ]; then
@@ -510,11 +762,6 @@ apply_user_xft_dpi() {
         fi
         return 0
     fi
-    case $dpi in
-        *[!0-9.]* | .* | *.*.*)
-            echo "Ignoring Xft.dpi: $dpi is not a number" >&2
-            return 0 ;;
-    esac
 
     # gsd-xsettings uses a UI scale of 1 if GNOME Flashback does not answer.
     # Flashback starts with the session, so wait for it briefly.
@@ -539,40 +786,25 @@ same_number() { # same_number <a> <b>
     awk -v a="$1" -v b="$2" 'BEGIN { exit !((a - b) ^ 2 < 1e-12) }'
 }
 
-# Loads the Xresource files into trawl. 
+# Loads the Xresource files into trawl, as load_regolith_xres does
 # NOTE: Will load sway specific reource files
 load_regolith_trawlres() {
-    # An override file that cannot be read is named once and passed over
-    local override="$USER_XRESOURCE_OVERRIDE_FILE"
-    xres_file_readable "$override" || override=""
+    resolve_layer_xres_files
 
-    if [ -n "$override" ]; then
-        trawldb --cpp "$XRES_CPP" -I "$USER_XRESOURCE_SEARCH_PATH" --merge "$override" \
-            || echo "Could not merge X resources from $override" >&2
+    if [ "${#LAYER_XRESOURCE_FILES[@]}" -gt 0 ]; then
+        trawl_merge_files "${LAYER_XRESOURCE_FILES[@]}"
     fi
 
-    resolve_default_look_path
-
-    # As with xrescat, a store with nothing in it must not stop the login
-    LOOK_STYLE_ROOT_PATH=$(trawlcat regolith.look.path "$DEFAULT_XRESOURCE_LOOK_PATH" 2>/dev/null) \
-        || LOOK_STYLE_ROOT_PATH="$DEFAULT_XRESOURCE_LOOK_PATH"
-    [ -n "$LOOK_STYLE_ROOT_PATH" ] || LOOK_STYLE_ROOT_PATH="$DEFAULT_XRESOURCE_LOOK_PATH"
-
-    if [ -d "$LOOK_STYLE_ROOT_PATH" ]; then
-        LOOK_STYLE_ROOT_FILE="$LOOK_STYLE_ROOT_PATH/root"
-    else 
-        LOOK_STYLE_ROOT_FILE="$DEFAULT_XRESOURCE_LOOK_PATH/root"
-    fi
+    resolve_look_path trawlcat
 
     ACTIVE_LOOK_PATH=""
-    if [ -f "$LOOK_STYLE_ROOT_FILE" ]; then
-        trawldb --cpp "$XRES_CPP" -I "$USER_XRESOURCE_SEARCH_PATH" --merge "$LOOK_STYLE_ROOT_FILE" 
+    if is_settings_file "$LOOK_STYLE_ROOT_FILE"; then
+        trawl_merge_file "$LOOK_STYLE_ROOT_FILE"
         set_active_look_path
     fi #TODO: emit some dialog notifying user of invalid configuration on else
-    
-    if [ -n "$override" ]; then
-        trawldb --cpp "$XRES_CPP" -I "$USER_XRESOURCE_SEARCH_PATH" --merge "$override" \
-            || echo "Could not merge X resources from $override" >&2
+
+    if [ "${#LAYER_XRESOURCE_FILES[@]}" -gt 0 ]; then
+        trawl_merge_files "${LAYER_XRESOURCE_FILES[@]}"
     fi
 }
 
@@ -640,17 +872,19 @@ load_system_res_dir() { # load_system_res_dir <xrdb|trawldb> <nocpp option> <dir
 }
 
 # Load the X resources as the login does: ~/.Xdefaults and ~/.Xresources
-# first, then the Regolith Xresources and the look, which win over them
+# first, then the look, then the administrators' and the user's Regolith
+# Xresources, which win
 load_i3_resources() {
     load_standard_xres # ~/.Xdefaults and ~/.Xresources
-    load_regolith_xres # ~/.config/regolith3/Xresources and the look
+    load_regolith_xres # the look and the Regolith Xresources of every layer
     xres_i3_cleanup    # Single-quote workspace names for i3
     xres_number_workspace_names # Workspace names start with their number
     apply_user_xft_dpi # Xft.dpi from the files above, through gsd-xsettings
 }
 
 # Load the trawl resources as the login does: ~/.Xdefaults and ~/.Xresources
-# first, then the Regolith Xresources and the look, which win over them
+# first, then the look, then the administrators' and the user's Regolith
+# Xresources, which win
 load_sway_resources() {
     load_standard_trawlres
     load_regolith_trawlres
@@ -768,7 +1002,9 @@ apply_look() {
         return 0
     fi
 
-    if [ -n "$loader" ]; then
+    # A look without a loader script (a user's own, for one) has no such
+    # resource. A loader that is not a settings file is passed over too.
+    if is_settings_file "$loader"; then
         if [ "$keep_user" == "keep-user" ]; then
             read_look_record
             while read -r schema key value; do
