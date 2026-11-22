@@ -178,10 +178,10 @@ bare regolith-look refresh >"$HOME/refresh.log" 2>&1 || { cat "$HOME/refresh.log
 check "refresh: the user's database" "$(db_sum user)" "$before"
 check "refresh: Regolith gtk-theme" "$(rego get $iface gtk-theme)" "$look_theme"
 check "refresh: plain gtk-theme" "$(plain get $iface gtk-theme)" "'PlainTheme'"
-bare regolith-look set nord >"$HOME/set.log" 2>&1 || { cat "$HOME/set.log"; bad "set failed"; }
-nord_theme="'$(resource gtk.theme_name)'"
-check "set nord: the user's database" "$(db_sum user)" "$before"
-check "set nord: Regolith gtk-theme" "$(rego get $iface gtk-theme)" "$nord_theme"
+bare regolith-look set gruvbox >"$HOME/set.log" 2>&1 || { cat "$HOME/set.log"; bad "set failed"; }
+gruvbox_theme="'$(resource gtk.theme_name)'"
+check "set gruvbox: the user's database" "$(db_sum user)" "$before"
+check "set gruvbox: Regolith gtk-theme" "$(rego get $iface gtk-theme)" "$gruvbox_theme"
 
 # 2. The launchers, with an earlier Regolith session's profile and without
 for inherited in "" "$regolith_profile"; do
@@ -201,7 +201,7 @@ check "launcher: the user's database" "$(db_sum user)" "$before"
 # 3. regolith-diagnostic
 bare regolith-diagnostic > "$HOME/diagnostic.log" 2>&1 || true
 if grep -qxF "DCONF_PROFILE=$regolith_profile" "$HOME/diagnostic.log" \
-   && grep -qxF "$iface gtk-theme $nord_theme" "$HOME/diagnostic.log"; then
+   && grep -qxF "$iface gtk-theme $gruvbox_theme" "$HOME/diagnostic.log"; then
     ok "regolith-diagnostic reports the Regolith view"
 else
     bad "regolith-diagnostic does not report the Regolith view"
