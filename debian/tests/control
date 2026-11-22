@@ -257,7 +257,7 @@ Tests: plain-gnome-settings
 Depends: regolith-session-flashback,
          regolith-session-sway,
          regolith-look-default,
-         regolith-look-nord,
+         regolith-look-gruvbox,
          regolith-ftue,
          gnome-terminal,
          xrescat,
