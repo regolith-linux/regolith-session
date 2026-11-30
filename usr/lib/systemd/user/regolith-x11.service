@@ -12,7 +12,15 @@ After=gnome-session-manager.target
 
 Requisite=gnome-session-initialized.target
 PartOf=gnome-session-initialized.target
-Before=gnome-session-initialized.target
+# i3 and i3bar read the DPI (Xft.dpi) once, when they start, and
+# gsd-xsettings publishes it, at the display scale GNOME Flashback set up
+# (Flashback comes before gnome-session-initialized.target). So start i3
+# after gsd-xsettings, which comes after gnome-session-initialized.target,
+# and keep the rest of the session (gnome-session.target, then
+# graphical-session.target and autostart) waiting for i3, as before.
+After=gnome-session-initialized.target
+After=org.gnome.SettingsDaemon.XSettings.service
+Before=gnome-session.target
 
 PartOf=regolith-x11.target
 BindsTo=regolith-x11.target

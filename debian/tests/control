@@ -76,6 +76,39 @@ Depends: regolith-session-flashback,
          x11-xserver-utils
 Restrictions: allow-stderr
 
+Tests: x11-dpi-at-start
+Depends: regolith-session-flashback,
+         regolith-look-default,
+         i3-wm,
+         dbus,
+         fonts-dejavu-core,
+         gir1.2-glib-2.0,
+         procps,
+         python3,
+         python3-gi,
+         systemd,
+         x11-utils,
+         x11-xserver-utils,
+         xvfb
+Restrictions: allow-stderr
+
+Tests: x11-login-scale
+Depends: regolith-session-flashback,
+         gnome-session-bin,
+         gnome-settings-daemon,
+         gnome-flashback,
+         dbus-user-session,
+         libglib2.0-bin,
+         libpam-systemd,
+         procps,
+         python3,
+         systemd,
+         x11-utils,
+         x11-xserver-utils,
+         xserver-xorg-core,
+         xserver-xorg-video-dummy
+Restrictions: needs-root, isolation-container, allow-stderr, skippable
+
 Tests: ibus-wayland
 Depends: regolith-session-sway,
          ibus,
