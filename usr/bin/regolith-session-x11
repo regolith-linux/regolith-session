@@ -14,6 +14,22 @@ gdm3_xrdb_fixup() {
         load_system_xres
     fi
 }
+
+# regolith-x11.service starts after gsd-xsettings, so that i3 and i3bar find
+# the Xft.dpi it publishes when they start. systemd counts gsd-xsettings as
+# started once it owns its D-Bus name, a moment before it writes Xft.dpi into
+# the X resources; it answers D-Bus calls only after that. Make one call
+# before merging into the resources (a merge would race with its write) and
+# before starting i3. Without gsd-xsettings on the bus it fails at once.
+wait_for_xsettings() {
+    [ -n "${NOTIFY_SOCKET-}" ] || return 0
+    command -v busctl >/dev/null 2>&1 || return 0
+    timeout 5 busctl --user --auto-start=no --timeout=5 call \
+        org.gnome.SettingsDaemon.XSettings /org/gtk/Settings \
+        org.freedesktop.DBus.Properties Get ss org.gtk.Settings Modules \
+        >/dev/null 2>&1 || true
+}
+
 # Check if NOTIFY_SOCKET is available. This is used as a
 # test to see if the session uses systemd
 if [ -z "${NOTIFY_SOCKET-}" ]; then
@@ -31,6 +47,7 @@ fi
 
 # --------- Script Main -----------
 clear_wm_sockets    # SWAYSOCK and I3SOCK of an earlier session
+wait_for_xsettings  # Xft.dpi at the display scale, before i3 reads it
 
 gdm3_xrdb_fixup     # Remove when https://bugs.launchpad.net/ubuntu/+source/gdm3/+bug/1955850 is fixed
 load_i3_resources   # ~/.Xresources, ~/.config/regolith3/Xresources and the look, as 'regolith-look refresh' does

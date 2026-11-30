@@ -141,6 +141,23 @@ for directive in Requires Requisite BindsTo PartOf; do
     esac
 done
 
+# i3 and i3bar read the DPI (Xft.dpi) once, when they start, and
+# gsd-xsettings publishes it (regolith-desktop#900): i3 starts after it. Its
+# unit comes after gnome-session-initialized.target, so i3 comes after that
+# too, and the rest of the session waits for i3. Ordered before
+# gnome-session-initialized.target, i3 would close an ordering cycle and
+# systemd would drop gsd-xsettings from the login. The x11-login-scale test
+# logs in.
+expect regolith-x11.service After gnome-session-initialized.target
+expect regolith-x11.service After org.gnome.SettingsDaemon.XSettings.service
+expect regolith-x11.service Before gnome-session.target
+case " $(deps regolith-x11.service Before) " in
+    *" gnome-session-initialized.target "*)
+        echo "FAIL: regolith-x11.service has Before=gnome-session-initialized.target"
+        fail=1 ;;
+    *) echo "ok: regolith-x11.service has no Before=gnome-session-initialized.target" ;;
+esac
+
 # 4. Every OnFailure= and OnSuccess= handler must exist on this release;
 #    systemd only logs "not found" when it cannot enqueue one, and the exit
 #    goes unhandled.
