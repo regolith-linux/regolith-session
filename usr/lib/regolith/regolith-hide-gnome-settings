@@ -1,0 +1,339 @@
+#!/usr/bin/python3
+"""Hide GNOME Settings from the application lists of a Regolith session.
+
+Regolith's control centre installs an entry named Settings, and so does
+GNOME's, so launchers such as ilia list two Settings rows that look alike.
+Run by the session launchers before they exec gnome-session:
+
+    regolith-hide-gnome-settings SESSION_TYPE
+
+with XDG_CURRENT_DESKTOP already set to the session's desktop names. When
+Regolith's entry would be listed in the session and the system's GNOME
+Settings entry would be too, a copy of the system entry marked NoDisplay is
+written to a directory private to the user, and the search path to hand to
+the session (that directory first, then every directory the session was
+given, in order) is printed on stdout. GNOME Settings stays installed: its
+desktop id still resolves, to the same command, D-Bus activation, icon and
+translations, only application lists leave it out.
+
+Exits 0 when the launcher should export the printed value as XDG_DATA_DIRS
+and 1 when XDG_DATA_DIRS should go on exactly as it was received. Earlier
+logins' directories are dropped from an inherited search path and their
+copies removed, so the decision is taken afresh at each login. Only the
+user's own state directories count as earlier logins' directories: a
+directory of the same name that someone else provides stays on the path.
+"""
+
+import os
+import stat
+import sys
+import tempfile
+
+GNOME_ID = "org.gnome.Settings.desktop"
+REGOLITH_ID = "org.regolith.Settings.desktop"
+SESSIONS = ("regolith-x11", "regolith-wayland")
+DEFAULT_DATA_DIRS = "/usr/local/share:/usr/share"
+STATE_DIR = "regolith-session"
+
+
+def log(message):
+    print(f"regolith-hide-gnome-settings: {message}", file=sys.stderr)
+
+
+def is_session_dir(directory, sessions=SESSIONS):
+    """True if directory is a state directory an earlier Regolith login made
+    for this user: .../regolith-session/<session>, where both it and its
+    regolith-session parent are real directories owned by the user that
+    nobody else can write. Anything else, such as a like-named directory an
+    administrator or another user provides, or one that does not exist, is
+    not the session's to remove."""
+    path = directory.rstrip("/")
+    parts = path.split("/")
+    if not (path.startswith("/") and len(parts) >= 3
+            and parts[-2] == STATE_DIR and parts[-1] in sessions):
+        return False
+    uid = os.getuid()
+    for candidate in (path, os.path.dirname(path)):
+        try:
+            info = os.lstat(candidate)
+        except OSError:
+            return False
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != uid
+                or info.st_mode & 0o022):
+            return False
+    return True
+
+
+def trusted(path):
+    """True if nobody but the user (and root) can write to path or any
+    directory above it; root-owned sticky directories such as /tmp are
+    fine."""
+    uid = os.getuid()
+    while True:
+        info = os.lstat(path)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (uid, 0):
+            return False
+        if info.st_mode & 0o022:
+            if info.st_uid != 0 or not info.st_mode & stat.S_ISVTX:
+                return False
+        parent = os.path.dirname(path)
+        if parent == path:
+            return True
+        path = parent
+
+
+def private_subdir(base, *names):
+    """Create base/names... as directories owned by the user and writable
+    by nobody else, below a trusted base; return the path or None."""
+    if not trusted(base):
+        return None
+    uid = os.getuid()
+    path = base
+    for name in names:
+        path = os.path.join(path, name)
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            pass
+        info = os.lstat(path)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+            return None
+        if info.st_mode & 0o022:
+            os.chmod(path, stat.S_IMODE(info.st_mode) & ~0o022)
+    return path
+
+
+def cache_home():
+    """The user's cache directory (which may not exist yet), or ""."""
+    cache = os.environ.get("XDG_CACHE_HOME", "")
+    if not os.path.isabs(cache):
+        home = os.environ.get("HOME", "")
+        cache = os.path.join(home, ".cache") if os.path.isabs(home) else ""
+    return cache
+
+
+def state_bases():
+    """Where per-login state may live, best first, as (directory, create)
+    pairs: the runtime directory, if it is the user's own, then the user's
+    cache directory, which may not exist yet."""
+    uid = os.getuid()
+    bases = []
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if os.path.isabs(runtime):
+        try:
+            info = os.stat(runtime)
+            if (stat.S_ISDIR(info.st_mode) and info.st_uid == uid
+                    and not info.st_mode & 0o077):
+                bases.append((os.path.realpath(runtime), False))
+        except OSError:
+            pass
+    cache = cache_home()
+    if cache:
+        bases.append((cache, True))
+    return bases
+
+
+def session_dir(session):
+    """A private directory for this session's data, or None."""
+    for base, create in state_bases():
+        try:
+            if create:
+                os.makedirs(base, 0o700, exist_ok=True)
+                base = os.path.realpath(base)
+            directory = private_subdir(base, STATE_DIR, session)
+            if directory and private_subdir(directory, "applications"):
+                return directory
+        except OSError as error:
+            log(f"cannot use {base}: {error}")
+    return None
+
+
+def record_path(session):
+    """Where the directory a login of this session used is recorded, so
+    that a later login whose environment no longer points there (no
+    runtime directory, say) still finds the copy to clean up."""
+    cache = cache_home()
+    if not cache:
+        return None
+    return os.path.join(os.path.realpath(cache), STATE_DIR, session + ".dir")
+
+
+def recorded_dir(session):
+    """The directory recorded by an earlier login of this session, or None."""
+    record = record_path(session)
+    if not record:
+        return None
+    try:
+        info = os.lstat(record)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            return None
+        with open(record, encoding="utf-8", errors="replace") as handle:
+            directory = handle.read(4096).strip()
+    except OSError:
+        return None
+    return directory if is_session_dir(directory, (session,)) else None
+
+
+def update_record(session, directory):
+    """Record the directory this login uses for its copy, unless it is the
+    cache one, which every later login looks at anyway; otherwise forget
+    any earlier record."""
+    record = record_path(session)
+    if not record:
+        return
+    cache_dir = os.path.dirname(record)
+    if directory is None or os.path.dirname(directory) == cache_dir:
+        try:
+            os.unlink(record)
+        except FileNotFoundError:
+            pass
+        return
+    os.makedirs(os.path.dirname(cache_dir), 0o700, exist_ok=True)
+    if not private_subdir(os.path.dirname(cache_dir), STATE_DIR):
+        return
+    fd, temporary = tempfile.mkstemp(prefix=".", suffix=".tmp", dir=cache_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(directory + "\n")
+        os.replace(temporary, record)
+    except BaseException:
+        os.unlink(temporary)
+        raise
+
+
+def remove_stale(session, keep=None, dropped=()):
+    """Remove the copies earlier logins of this session left behind: in
+    the directories this login could use, in the user's own session
+    directories it took off an inherited search path, and in the one an
+    earlier login recorded."""
+    candidates = [os.path.join(os.path.realpath(base), STATE_DIR, session)
+                  for base, _create in state_bases()]
+    candidates += [directory for directory in dropped
+                   if os.path.basename(directory.rstrip("/")) == session]
+    recorded = recorded_dir(session)
+    if recorded:
+        candidates.append(recorded)
+    seen = {keep}
+    for directory in candidates:
+        directory = os.path.realpath(directory)
+        if directory in seen:
+            continue
+        seen.add(directory)
+        if not is_session_dir(directory, (session,)):
+            continue
+        stale = os.path.join(directory, "applications", GNOME_ID)
+        try:
+            os.unlink(stale)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            log(f"cannot remove {stale}: {error}")
+
+
+def hidden_copy(text):
+    """The entry with NoDisplay=true in its main group, everything else
+    unchanged."""
+    lines = []
+    group = None
+    for line in text.splitlines(keepends=True):
+        if line.startswith("["):
+            group = line.strip()[1:-1]
+            lines.append(line if line.endswith("\n") else line + "\n")
+            if group == "Desktop Entry":
+                lines.append("NoDisplay=true\n")
+            continue
+        if group == "Desktop Entry" and line.split("=", 1)[0].strip() == "NoDisplay":
+            continue
+        lines.append(line)
+    return "".join(lines)
+
+
+def write_hidden_copy(directory, source):
+    applications = os.path.join(directory, "applications")
+    with open(source, encoding="utf-8", errors="surrogateescape") as handle:
+        text = handle.read()
+    fd, temporary = tempfile.mkstemp(prefix=".", suffix=".tmp", dir=applications)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as handle:
+            handle.write(hidden_copy(text))
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, os.path.join(applications, GNOME_ID))
+    except BaseException:
+        os.unlink(temporary)
+        raise
+
+
+def listed_entries():
+    """The installed entries as a GLib-based launcher sees them, by desktop
+    id. Unlike a lookup by id, the list honours an entry hidden with
+    Hidden=true in a directory earlier in the search path."""
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio
+    return {app.get_id(): app for app in Gio.AppInfo.get_all()}
+
+
+def gnome_entry_to_hide():
+    """The system's GNOME Settings entry if both Settings entries would be
+    listed with the current environment, else None."""
+    entries = listed_entries()
+    regolith = entries.get(REGOLITH_ID)
+    gnome = entries.get(GNOME_ID)
+    if regolith is None or gnome is None:
+        return None
+    if not (regolith.should_show() and gnome.should_show()):
+        return None
+    from gi.repository import GLib
+    source = gnome.get_filename()
+    user_applications = os.path.join(GLib.get_user_data_dir(), "applications")
+    if not source or os.path.dirname(source) == user_applications:
+        # The user's own copy decides what they see.
+        return None
+    return source
+
+
+def main():
+    session = sys.argv[1] if len(sys.argv) > 1 else ""
+    if session not in SESSIONS:
+        raise SystemExit(f"usage: {sys.argv[0]} {{{'|'.join(SESSIONS)}}}")
+    received = os.environ.get("XDG_DATA_DIRS")
+    given = received.split(":") if received else []
+    dropped = [directory for directory in given if is_session_dir(directory)]
+    kept = [directory for directory in given if directory not in dropped]
+    search_path = ":".join(kept) or DEFAULT_DATA_DIRS
+    # Decide with the path as the system gives it, without earlier logins'
+    # directories.
+    os.environ["XDG_DATA_DIRS"] = search_path
+
+    directory = None
+    try:
+        source = gnome_entry_to_hide()
+        if source:
+            directory = session_dir(session)
+            if directory is None:
+                log("no private directory available; GNOME Settings stays listed")
+            else:
+                write_hidden_copy(directory, source)
+    except Exception as error:  # never keep the session from starting
+        log(f"{type(error).__name__}: {error}")
+        directory = None
+    try:
+        remove_stale(session, keep=directory, dropped=dropped)
+    except Exception as error:
+        log(f"{type(error).__name__}: {error}")
+    try:
+        update_record(session, directory)
+    except Exception as error:
+        log(f"cannot record the session directory: {type(error).__name__}: {error}")
+
+    if directory:
+        print(f"{directory}:{search_path}")
+        return 0
+    if kept != given:
+        print(":".join(kept))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
