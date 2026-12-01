@@ -26,9 +26,19 @@ case ":${XDG_CONFIG_DIRS-}:" in
 esac
 
 # Keep this session's settings out of the user's other desktops; gnome-session
-# passes DCONF_PROFILE on to everything it starts.
+# passes DCONF_PROFILE on to everything it starts, and a standalone session
+# inherits it from here.
+# shellcheck source=/dev/null
 source /usr/lib/regolith/regolith-session-common.sh
 use_regolith_settings
+
+# A user who is already logged in can start a second, independent session,
+# for example with startx on another console. gnome-session runs only one
+# session per user, so that session runs standalone. --standalone asks for
+# a standalone session in any case.
+if standalone_session_wanted "$@"; then
+    exec /usr/lib/regolith/regolith-session-standalone x11
+fi
 
 if [ -f /etc/os-release ]; then
     # shellcheck disable=SC1091
