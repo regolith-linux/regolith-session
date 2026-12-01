@@ -25,6 +25,11 @@
 # A service that fails is started again, as its unit would be. When the window
 # manager exits, the session stops all of them and its bus.
 #
+# Services that exist once per user (dconf, the secrets service, the
+# permission store, the document portal, gvfs) are not started again: on the
+# session's bus, regolith-session-bus-bridge forwards their names to the
+# user's bus.
+#
 # Usage: regolith-session-standalone x11|wayland
 
 set -u -o pipefail
@@ -266,20 +271,71 @@ required_components() {
         "/usr/share/gnome-session/sessions/$SESSION_NAME.session" | tr ';' '\n'
 }
 
+# Some services run once per user, on the user's bus: dconf, the secrets
+# service, the permission store, the document portal and gvfs. A second copy
+# on the session's bus would lose dconf writes, fight over the FUSE mounts or
+# not start at all. regolith-session-bus-bridge owns their names on the
+# session's bus and forwards to the user's bus. The session's bus finds it
+# first, through a service directory of the session's own, listed before the
+# standard ones. Prints the bus configuration to use; with no user's bus,
+# nothing to bridge or no bridge, the standard session bus.
+BRIDGE=/usr/lib/regolith/regolith-session-bus-bridge
+bridge_bus_config() { # bridge_bus_config <user bus address>
+    local dir=$REGOLITH_SESSION_DIR/services name names=()
+    [ -n "$1" ] && [ -x "$BRIDGE" ] || return 1
+    while IFS= read -r name; do
+        [ -n "$name" ] && names+=("$name")
+    done < <(timeout 10 "$BRIDGE" --list-names --user-bus "$1")
+    [ ${#names[@]} -gt 0 ] || return 1
+    mkdir -p "$dir" || return 1
+    local IFS=,
+    for name in "${names[@]}"; do
+        printf '[D-BUS Service]\nName=%s\nExec=%s --user-bus %s --names %s\n' \
+            "$name" "$BRIDGE" "$1" "${names[*]}" > "$dir/$name.service"
+    done
+    cat > "$REGOLITH_SESSION_DIR/bus.conf" <<EOF
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <servicedir>$dir</servicedir>
+  <include>/usr/share/dbus-1/session.conf</include>
+</busconfig>
+EOF
+    log "forwarding ${names[*]} to the user's bus"
+}
+
 start_bus() {
-    local i bus_pid
+    local i bus_pid user_bus config=(--session)
+    # The user's bus, as standalone_session_wanted finds it
+    user_bus=${DBUS_SESSION_BUS_ADDRESS-}
+    if [ -z "$user_bus" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+        user_bus=unix:path=$XDG_RUNTIME_DIR/bus
+    fi
+    if bridge_bus_config "$user_bus"; then
+        config=(--config-file="$REGOLITH_SESSION_DIR/bus.conf")
+    fi
     export DBUS_SESSION_BUS_ADDRESS="unix:path=$REGOLITH_SESSION_DIR/bus"
-    dbus-daemon --session --nofork --nopidfile --address="$DBUS_SESSION_BUS_ADDRESS" < /dev/null &
+    dbus-daemon "${config[@]}" --nofork --nopidfile --address="$DBUS_SESSION_BUS_ADDRESS" < /dev/null &
     bus_pid=$!
     for ((i = 0; i < 50; i++)); do
         if [ -S "$REGOLITH_SESSION_DIR/bus" ]; then
-            return 0
+            break
         fi
         kill -0 "$bus_pid" 2>/dev/null || break
         sleep 0.1
     done
-    log "could not start a D-Bus session bus"
-    return 1
+    if [ ! -S "$REGOLITH_SESSION_DIR/bus" ]; then
+        log "could not start a D-Bus session bus"
+        return 1
+    fi
+    # Start the bridge before anything uses dconf
+    if [ -f "$REGOLITH_SESSION_DIR/services/ca.desrt.dconf.service" ] \
+       && ! dbus-send --session --print-reply --reply-timeout=10000 \
+            --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+            org.freedesktop.DBus.StartServiceByName string:ca.desrt.dconf uint32:0 > /dev/null; then
+        log "could not start $BRIDGE"
+    fi
+    return 0
 }
 
 start_trawld() {

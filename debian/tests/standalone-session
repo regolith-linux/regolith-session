@@ -25,7 +25,13 @@
 #  - its logout key's command ends it, all of its processes and its bus are
 #    gone afterwards (also a service its bus started that would outlive the
 #    bus, and a program started from the window manager that doesn't use
-#    the display), and the first session runs on unchanged.
+#    the display), and the first session runs on unchanged;
+#  - the per-user services reach the user bus's single instances through
+#    regolith-session-bus-bridge: real dconf-service (writes from both
+#    sessions persist, change signals cross), gnome-keyring, the permission
+#    store and gvfs, and a stand-in for the document portal (FUSE) for file
+#    descriptors both ways, a service's call back to a client and a signal
+#    to one client. The second session runs none of them itself.
 # Then, for the launchers: without a service manager a gnome-session on the
 # user bus also counts as a running session, --standalone asks for a
 # standalone session, the reboot key ends the session and then reboots, and
@@ -308,6 +314,172 @@ Name=org.regolith.Test.Linger
 Exec=$T/bin/linger
 EOF
 
+cat > "$T/docs.py" <<'EOF'
+# A stand-in for the document portal (which needs FUSE): it owns
+# org.freedesktop.portal.Documents on the user bus and reports what it gets.
+#  - Documents.Add(h fd, b, b) -> s: what the fd holds
+#  - org.regolith.Test.Bridge.Open() -> h: a pipe holding "from-service"
+#  - org.regolith.Test.Bridge.Echo(s name) -> (s answer, u caller pid):
+#    calls Ask() on <name>'s /org/regolith/Test/Client, and sends a Hello
+#    signal to the caller alone
+import os
+import sys
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+XML = """
+<node>
+  <interface name="org.freedesktop.portal.Documents">
+    <method name="Add">
+      <arg type="h" direction="in"/><arg type="b" direction="in"/>
+      <arg type="b" direction="in"/><arg type="s" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.regolith.Test.Bridge">
+    <method name="Open"><arg type="h" direction="out"/></method>
+    <method name="Echo">
+      <arg type="s" direction="in"/>
+      <arg type="s" direction="out"/><arg type="u" direction="out"/>
+    </method>
+    <signal name="Hello"><arg type="s"/></signal>
+  </interface>
+</node>
+"""
+PATH = "/org/freedesktop/portal/documents"
+
+
+def caller_pid(conn, sender):
+    return conn.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                          "GetConnectionUnixProcessID", GLib.Variant("(s)", (sender,)),
+                          GLib.VariantType("(u)"), 0, -1, None).unpack()[0]
+
+
+def on_call(conn, sender, path, iface, method, params, inv):
+    if method == "Add":
+        fd = inv.get_message().get_unix_fd_list().get(params.unpack()[0])
+        data = os.read(fd, 4096).decode()
+        os.close(fd)
+        inv.return_value(GLib.Variant("(s)", (data,)))
+    elif method == "Open":
+        r, w = os.pipe()
+        os.write(w, b"from-service")
+        os.close(w)
+        fds = Gio.UnixFDList.new()
+        idx = fds.append(r)
+        os.close(r)
+        inv.return_value_with_unix_fd_list(GLib.Variant("(h)", (idx,)), fds)
+    elif method == "Echo":
+        pid = caller_pid(conn, sender)
+        conn.emit_signal(sender, PATH, "org.regolith.Test.Bridge", "Hello",
+                         GLib.Variant("(s)", ("hello",)))
+
+        def answered(c, res):
+            try:
+                answer = c.call_finish(res).unpack()[0]
+            except GLib.Error as e:
+                answer = "error: " + e.message
+            inv.return_value(GLib.Variant("(su)", (answer, pid)))
+        conn.call(params.unpack()[0], "/org/regolith/Test/Client", "org.regolith.Test.Client",
+                  "Ask", None, GLib.VariantType("(s)"), 0, 5000, None, answered)
+
+
+def on_bus(conn, _name):
+    for iface in Gio.DBusNodeInfo.new_for_xml(XML).interfaces:
+        conn.register_object(PATH, iface, on_call, None, None)
+
+
+Gio.bus_own_name(Gio.BusType.SESSION, "org.freedesktop.portal.Documents",
+                 Gio.BusNameOwnerFlags.NONE, on_bus, None, lambda *a: sys.exit(1))
+GLib.MainLoop().run()
+EOF
+
+cat > "$T/docs-client.py" <<'EOF'
+# Client of the document portal stand-in, on the second session's bus:
+# passes an fd each way, answers the service's call back, and waits for the
+# signal the service sends to it alone. One "ok:"/"FAIL:" line per check,
+# then the pid the service saw as the caller.
+import os
+import tempfile
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+NAME = "org.freedesktop.portal.Documents"
+PATH = "/org/freedesktop/portal/documents"
+CLIENT_XML = """<node><interface name="org.regolith.Test.Client">
+<method name="Ask"><arg type="s" direction="out"/></method></interface></node>"""
+
+bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+me = bus.get_unique_name()
+
+
+def report(what, good, detail):
+    print(f"{'ok' if good else 'FAIL'}: {what} ({detail})", flush=True)
+
+
+with tempfile.TemporaryFile() as f:
+    f.write(b"doc-content")
+    f.seek(0)
+    fds = Gio.UnixFDList.new()
+    idx = fds.append(f.fileno())
+    try:
+        reply, _ = bus.call_with_unix_fd_list_sync(
+            NAME, PATH, NAME, "Add", GLib.Variant("(hbb)", (idx, False, False)),
+            GLib.VariantType("(s)"), 0, 10000, fds, None)
+        got = reply.unpack()[0]
+    except GLib.Error as e:
+        got = "error: " + e.message
+report("the bridge passes an fd to the per-user service", got == "doc-content", got)
+
+try:
+    reply, out = bus.call_with_unix_fd_list_sync(
+        NAME, PATH, "org.regolith.Test.Bridge", "Open", None, GLib.VariantType("(h)"),
+        0, 10000, None, None)
+    fd = out.get(reply.unpack()[0])
+    got = os.read(fd, 100).decode()
+    os.close(fd)
+except GLib.Error as e:
+    got = "error: " + e.message
+report("the bridge passes an fd from the per-user service", got == "from-service", got)
+
+hello = []
+bus.signal_subscribe(None, "org.regolith.Test.Bridge", "Hello", PATH, None, 0,
+                     lambda *args: hello.append(args[-1].unpack()[0]))
+
+
+def on_ask(conn, sender, path, iface, method, params, inv):
+    inv.return_value(GLib.Variant("(s)", ("answer-from-" + me,)))
+
+
+bus.register_object("/org/regolith/Test/Client",
+                    Gio.DBusNodeInfo.new_for_xml(CLIENT_XML).interfaces[0], on_ask, None, None)
+loop = GLib.MainLoop()
+echo = {}
+
+
+def echoed(c, res):
+    try:
+        echo["answer"], echo["pid"] = c.call_finish(res).unpack()
+    except GLib.Error as e:
+        echo["answer"], echo["pid"] = "error: " + e.message, 0
+    GLib.timeout_add(500, loop.quit)
+
+
+bus.call(NAME, PATH, "org.regolith.Test.Bridge", "Echo", GLib.Variant("(s)", (me,)),
+         GLib.VariantType("(su)"), 0, 15000, None, echoed)
+GLib.timeout_add(20000, loop.quit)
+loop.run()
+report("the per-user service's call back to the client that named itself reaches it",
+       echo.get("answer") == "answer-from-" + me, echo.get("answer"))
+report("a signal the per-user service sends to one client reaches it", hello == ["hello"], hello)
+print(f"caller-pid: {echo.get('pid')}", flush=True)
+EOF
+
 # For the launcher cases: a window manager script that records its
 # environment and, with VARIANT_QUIT, runs the quit helper as the reboot key
 # would; i3-msg only records
@@ -398,6 +570,8 @@ connected_from_session() { # connected_from_session <address> <dir>
     for name in $(bus_call "$1" ListNames | sed -n 's/^ *string "\(:.*\)"$/\1/p'); do
         pid=$(bus_owner_pid "$1" "$name")
         [ -n "$pid" ] || continue
+        # The bridge's connections are what it is for (bridge_checks)
+        grep -qs regolith-session-bus-bridge "/proc/$pid/cmdline" && continue
         if tr '\0' '\n' 2>/dev/null < "/proc/$pid/environ" | grep -qxF "REGOLITH_SESSION_DIR=$2"; then
             echo "$pid $(cat "/proc/$pid/comm" 2>/dev/null)"
         fi
@@ -422,7 +596,9 @@ user_side_state() {
     echo "== service manager units"
     cat "$STATE/manager-units"
     echo "== user bus names"
-    bus_names "$USERBUS"
+    # The per-user services that the second session uses through the bridge
+    # start on the user bus, as when the first session uses them
+    bus_names "$USERBUS" | grep -vE "$BRIDGED_RE"
     echo "== user bus activation environment"
     probe_env "$USERBUS"
 }
@@ -480,6 +656,20 @@ PIDS_STARTED+=("$FAKES_PID")
 wait_for "the stand-ins" bus_has "$USERBUS" org.freedesktop.systemd1 || exit 1
 wait_for "the stand-ins" bus_has "$USERBUS" org.gnome.SessionManager || exit 1
 
+# The per-user services on the user bus: dconf-service, the permission store
+# and gvfs as the bus starts them, gnome-keyring with an unlocked login
+# keyring, and the document portal's stand-in
+BRIDGED_RE='^(ca\.desrt\.dconf|org\.freedesktop\.secrets|org\.gnome\.keyring|org\.freedesktop\.impl\.portal\.(Secret|PermissionStore)|org\.freedesktop\.portal\.Documents|org\.gtk\.vfs\..*)$'
+PER_USER='dconf-service|gnome-keyring-d|xdg-permission-|xdg-document-po|gvfsd|gvfsd-trash|gvfsd-metadata'
+DBUS_SESSION_BUS_ADDRESS=$USERBUS dconf write /org/regolith/test/first "'one'"
+printf 'test' | DBUS_SESSION_BUS_ADDRESS=$USERBUS gnome-keyring-daemon --foreground \
+    --components=secrets --unlock > "$T/keyring.log" 2>&1 &
+PIDS_STARTED+=($!)
+DBUS_SESSION_BUS_ADDRESS=$USERBUS python3 "$T/docs.py" > "$T/docs.log" 2>&1 < /dev/null &
+PIDS_STARTED+=($!)
+wait_for "gnome-keyring" bus_has "$USERBUS" org.freedesktop.secrets || exit 1
+wait_for "the document portal stand-in" bus_has "$USERBUS" org.freedesktop.portal.Documents || exit 1
+
 # Common checks once the second session has ended
 after_logout() { # after_logout <wm> <session dir> <mark> <state before> <launcher pid> <linger pid>
     local wm=$1 dir=$2 mark=$3 before=$4 leader=$5 linger=$6 left
@@ -510,6 +700,102 @@ after_logout() { # after_logout <wm> <session dir> <mark> <state before> <launch
         fail "$wm: the user's side changed (- before the second session, + after it):"
         sed 's/^/    /' "$T/state-diff"
     fi
+}
+
+# The user's per-user service processes
+per_user_pids() { pgrep -u "$(id -u)" -x "$PER_USER" | sort -n | tr '\n' ' '; }
+
+# The per-user services, from the second session's bus <bus2>, reach the
+# user bus's instances through the bridge (regolith-session-bus-bridge)
+bridge_checks() { # bridge_checks <wm> <session dir> <bus2>
+    local wm=$1 dir=$2 bus2=$3 p name n i copies w1 w2 c
+    p=$(bus_owner_pid "$bus2" ca.desrt.dconf)
+    check "$wm: the bridge owns ca.desrt.dconf on the second session's bus" eval \
+        "[ -n '$p' ] && grep -q regolith-session-bus-bridge /proc/$p/cmdline && [ \"\$(proc_env '$p' REGOLITH_SESSION_DIR)\" = '$dir' ]"
+    for name in org.freedesktop.secrets org.freedesktop.impl.portal.PermissionStore \
+                org.freedesktop.portal.Documents org.gtk.vfs.Daemon; do
+        check "$wm: the bridge owns $name there too" eval "[ \"\$(bus_owner_pid '$bus2' $name)\" = '$p' ]"
+    done
+
+    # dconf: alternate writes, as two dconf-services would lose them
+    n=0
+    for i in $(seq 10); do
+        DBUS_SESSION_BUS_ADDRESS=$bus2 dconf write /org/regolith/test/second "$i"
+        DBUS_SESSION_BUS_ADDRESS=$USERBUS dconf write /org/regolith/test/first "$((i + 100))"
+        if [ "$(DBUS_SESSION_BUS_ADDRESS=$USERBUS dconf read /org/regolith/test/second)" = "$i" ] \
+           && [ "$(DBUS_SESSION_BUS_ADDRESS=$bus2 dconf read /org/regolith/test/first)" = "$((i + 100))" ]; then
+            n=$((n + 1))
+        fi
+    done
+    check "$wm: dconf: writes from both sessions persist ($n of 10 rounds)" [ "$n" = 10 ]
+    DBUS_SESSION_BUS_ADDRESS=$bus2 timeout 20 dconf watch /org/regolith/test/ > "$T/$wm-watch2" 2>&1 &
+    w2=$!
+    DBUS_SESSION_BUS_ADDRESS=$USERBUS timeout 20 dconf watch /org/regolith/test/ > "$T/$wm-watch1" 2>&1 &
+    w1=$!
+    sleep 1
+    DBUS_SESSION_BUS_ADDRESS=$USERBUS dconf write /org/regolith/test/first "'from-the-first'"
+    DBUS_SESSION_BUS_ADDRESS=$bus2 dconf write /org/regolith/test/second "'from-the-second'"
+    check "$wm: dconf: the second session's programs see the first's changes" \
+        wait_for "dconf watch" grep -qF "'from-the-first'" "$T/$wm-watch2"
+    check "$wm: dconf: the first session's programs see the second's changes" \
+        wait_for "dconf watch" grep -qF "'from-the-second'" "$T/$wm-watch1"
+    kill "$w1" "$w2" 2>/dev/null
+
+    # File descriptors, a call back to a client, a signal to one client
+    DBUS_SESSION_BUS_ADDRESS=$bus2 timeout 60 python3 "$T/docs-client.py" > "$T/$wm-docs" 2>&1
+    while IFS= read -r c; do
+        case "$c" in
+            ok:*) ok "$wm: ${c#ok: }" ;;
+            FAIL:*) fail "$wm: ${c#FAIL: }" ;;
+        esac
+    done < "$T/$wm-docs"
+    check "$wm: the document portal stand-in's four checks ran" [ "$(grep -c '^ok' "$T/$wm-docs")" = 4 ] \
+        || sed 's/^/    /' "$T/$wm-docs"
+    check "$wm: the per-user service sees the bridge as the caller" \
+        grep -qxF "caller-pid: $p" "$T/$wm-docs"
+
+    DBUS_SESSION_BUS_ADDRESS=$bus2 gdbus call --session --dest org.freedesktop.impl.portal.PermissionStore \
+        --object-path /org/freedesktop/impl/portal/PermissionStore \
+        --method org.freedesktop.impl.portal.PermissionStore.SetPermission \
+        regolith-test true "id-$wm" app1 "['yes']" > /dev/null 2>&1
+    check "$wm: the permission store: a permission set in the second session is in the user's store" eval \
+        "DBUS_SESSION_BUS_ADDRESS=$USERBUS gdbus call --session --dest org.freedesktop.impl.portal.PermissionStore --object-path /org/freedesktop/impl/portal/PermissionStore --method org.freedesktop.impl.portal.PermissionStore.Lookup regolith-test id-$wm 2>/dev/null | grep -qF \"'app1': ['yes']\""
+
+    printf 'second-%s' "$wm" | DBUS_SESSION_BUS_ADDRESS=$bus2 timeout 20 secret-tool store --label=test regolith-test "second-$wm"
+    printf 'first-%s' "$wm" | DBUS_SESSION_BUS_ADDRESS=$USERBUS timeout 20 secret-tool store --label=test regolith-test "first-$wm"
+    check "$wm: secrets: stored in the second session, found in the first" eval \
+        "[ \"\$(DBUS_SESSION_BUS_ADDRESS=$USERBUS timeout 20 secret-tool lookup regolith-test second-$wm)\" = second-$wm ]"
+    check "$wm: secrets: stored in the first session, found in the second" eval \
+        "[ \"\$(DBUS_SESSION_BUS_ADDRESS=$bus2 timeout 20 secret-tool lookup regolith-test first-$wm)\" = first-$wm ]"
+
+    # gvfs: the trash backend is a peer of the user bus without a name of
+    # its own, which gvfsd names to its clients
+    touch "$HOME/trash-me-$wm"
+    DBUS_SESSION_BUS_ADDRESS=$bus2 timeout 20 gio trash "$HOME/trash-me-$wm"
+    check "$wm: gvfs: the second session lists the trash through the user's gvfsd" eval \
+        "DBUS_SESSION_BUS_ADDRESS=$bus2 timeout 20 gio list trash:/// 2>/dev/null | grep -qx trash-me-$wm"
+
+    copies=""
+    for i in $(pgrep -u "$(id -u)" -x "$PER_USER"); do
+        [ "$(proc_env "$i" REGOLITH_SESSION_DIR)" = "$dir" ] && copies="$copies $i($(cat "/proc/$i/comm"))"
+    done
+    check "$wm: the second session runs no per-user service of its own${copies:+:$copies}" test -z "$copies"
+    for c in dconf-service gnome-keyring-d xdg-permission- gvfsd; do
+        n=$(pgrep -u "$(id -u)" -x "$c" | wc -l)
+        check "$wm: one $c for the user ($n)" [ "$n" = 1 ]
+    done
+    per_user_pids > "$T/$wm-per-user"
+}
+
+bridge_after() { # bridge_after <wm>
+    local wm=$1
+    check "$wm: the per-user services are the same processes after the logout" eval \
+        "[ \"\$(per_user_pids)\" = \"\$(cat '$T/$wm-per-user')\" ]"
+    DBUS_SESSION_BUS_ADDRESS=$USERBUS dconf write /org/regolith/test/after "'$wm'"
+    check "$wm: dconf still works in the first session" eval \
+        "[ \"\$(DBUS_SESSION_BUS_ADDRESS=$USERBUS dconf read /org/regolith/test/after)\" = \"'$wm'\" ]"
+    check "$wm: secrets still work in the first session" eval \
+        "[ \"\$(DBUS_SESSION_BUS_ADDRESS=$USERBUS timeout 20 secret-tool lookup regolith-test second-$wm)\" = second-$wm ]"
 }
 
 # ---------------------------------------------------------------------------
@@ -568,7 +854,8 @@ x11_round() {
     check "x11: gsd-xsettings of the second session serves its bus only" eval \
         "[ \"\$(bus_owner_pid '$bus2' org.gnome.SettingsDaemon.XSettings)\" = \"\$(session_pid_of '$dir' gsd-xsettings)\" ] && ! bus_has '$USERBUS' org.gnome.SettingsDaemon.XSettings"
     p=$(connected_from_session "$USERBUS" "$dir")
-    check "x11: no process of the second session is connected to the user bus${p:+ (connected: $p)}" test -z "$p"
+    check "x11: no process of the second session but the bridge is connected to the user bus${p:+ (connected: $p)}" test -z "$p"
+    bridge_checks x11 "$dir" "$bus2"
 
     i3-msg -s "$s2sock" exec "xmessage -name ms-x11-two second" > /dev/null
     i3-msg -s "$s1sock" exec "xmessage -name ms-x11-one-more first" > /dev/null
@@ -599,6 +886,7 @@ x11_round() {
     value=$(DISPLAY=":$d2" xrescat wm.program.logout)
     i3-msg -s "$s2sock" exec "$value --no-prompt" > /dev/null
     after_logout x11 "$dir" "$mark" "$before" "$leader" "${linger:-0}"
+    bridge_after x11
     check "x11: the first session's i3 still runs, with its windows" eval \
         "tree_has i3-msg '$s1sock' ms-x11-one && tree_has i3-msg '$s1sock' ms-x11-one-more"
     DISPLAY=":$d1" xrdb -query > "$T/x11-xrdb1-after"
@@ -679,7 +967,8 @@ sway_round() {
     check "sway: the second session runs kanshi with its configuration, for its display" \
         grep -qxF "2 kanshi start $wl2 -c $HOME/.config/regolith3/kanshi/config" "$RECORD"
     p=$(connected_from_session "$USERBUS" "$dir")
-    check "sway: no process of the second session is connected to the user bus${p:+ (connected: $p)}" test -z "$p"
+    check "sway: no process of the second session but the bridge is connected to the user bus${p:+ (connected: $p)}" test -z "$p"
+    bridge_checks sway "$dir" "$bus2"
 
     q=$(wc -l < "$RECORD")
     swaymsg -s "$s2sock" reload > /dev/null
@@ -718,6 +1007,7 @@ sway_round() {
     value=$(DBUS_SESSION_BUS_ADDRESS=$bus2 trawlcat wm.program.logout none)
     swaymsg -s "$s2sock" exec "$value --no-prompt" > /dev/null
     after_logout sway "$dir" "$mark" "$before" "$leader" "${linger:-0}"
+    bridge_after sway
     check "sway: the second session's sockets are gone" eval \
         "[ ! -e '$s2sock' ] && [ ! -e '$XDG_RUNTIME_DIR/$wl2' ]"
     check "sway: the first session's sway still runs, with its windows" eval \
