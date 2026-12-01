@@ -12,4 +12,5 @@ usr/share/themes/Regolith
 etc/xdg/xdg-regolith-x11
 usr/lib/systemd/user/gnome-initial-setup-first-login.service.d/regolith-x11.conf
 usr/lib/systemd/user/gnome-initial-setup-upgrade-login.service.d/regolith-x11.conf
+usr/lib/systemd/user/org.freedesktop.IBus.session.GNOME.service.d/regolith-x11.conf
 usr/share/xdg-terminal-exec/regolith-xdg-terminals.list
