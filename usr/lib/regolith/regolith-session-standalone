@@ -1,0 +1,385 @@
+#!/bin/bash
+# Run a Regolith session outside the user's systemd service manager.
+#
+# gnome-session runs the Regolith session in the user's service manager, and
+# the service manager has one graphical session per user. A user who is
+# already logged in can't start a second session that way: gnome-session
+# refuses it, after it has already pointed the first session's environment at
+# the new display. So regolith-session-x11-launch (startx, xinit) and
+# regolith-session-wayland-launch (a text console) run the session with this
+# instead when another graphical session of the user is running, or when
+# given --standalone (see standalone_session_wanted).
+#
+# The session leaves the service manager (its environment and its units) and
+# the user's D-Bus session bus alone. It exports REGOLITH_SESSION_MODE=
+# standalone, which tells the window manager configurations to do the same,
+# and runs with a D-Bus session bus of its own. It starts the services that
+# the service manager starts in a managed session, bound to this session's
+# display and bus:
+#  - trawld;
+#  - X11: the components that regolith-x11.session requires (GNOME Flashback
+#    and the GNOME settings daemons), and Flashback's idle monitor and polkit
+#    agent;
+#  - sway: the Regolith power, input and display daemons, kanshi, and
+#    gsd-xsettings for Xwayland.
+# A service that fails is started again, as its unit would be. When the window
+# manager exits, the session stops all of them and its bus.
+#
+# Usage: regolith-session-standalone x11|wayland
+
+set -u -o pipefail
+
+log() {
+    echo "regolith-session-standalone: $*" >&2
+}
+
+# Run by the window manager (see discover_wm_environment): write the variables
+# that the window manager set for its clients.
+if [ "${1-}" = --dump-env ]; then
+    out=${REGOLITH_SESSION_DIR:?}/wm-env
+    for var in WAYLAND_DISPLAY DISPLAY SWAYSOCK I3SOCK; do
+        printf '%s=%s\n' "$var" "${!var-}"
+    done > "$out.tmp" && mv "$out.tmp" "$out"
+    exit
+fi
+
+case "${1-}" in
+    x11)
+        SESSION_NAME=regolith-x11
+        WM_LAUNCHER=regolith-session-x11
+        : "${XDG_CURRENT_DESKTOP:=Regolith:GNOME-Flashback:GNOME}"
+        ;;
+    wayland)
+        SESSION_NAME=regolith-wayland
+        WM_LAUNCHER=regolith-session-wayland
+        : "${XDG_CURRENT_DESKTOP:=Regolith-Wayland:GNOME:sway}"
+        ;;
+    *)
+        echo "Usage: $0 x11|wayland" >&2
+        exit 2
+        ;;
+esac
+
+if [ -z "${XDG_RUNTIME_DIR-}" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
+    log "XDG_RUNTIME_DIR is not set or does not exist"
+    exit 1
+fi
+
+# The session is a process group of its own, which is what teardown stops.
+# xinit and an interactive shell start it as one. Otherwise start a new
+# session; setsid keeps the pid, so whoever started it still waits for it.
+read -r PROC_STAT < /proc/$$/stat
+PROC_STAT=${PROC_STAT##*) }
+read -r _ _ PGRP _ <<< "$PROC_STAT"
+if [ "$PGRP" != $$ ]; then
+    exec setsid "$0" "$@"
+fi
+
+export REGOLITH_SESSION_MODE=standalone
+export XDG_SESSION_TYPE=$1
+export XDG_CURRENT_DESKTOP
+if [ -z "${XDG_SESSION_DESKTOP-}" ]; then
+    export XDG_SESSION_DESKTOP=$SESSION_NAME
+fi
+case ":${XDG_CONFIG_DIRS-}:" in
+    *":/etc/xdg/xdg-$SESSION_NAME:"*) ;;
+    *) export XDG_CONFIG_DIRS="/etc/xdg/xdg-$SESSION_NAME:${XDG_CONFIG_DIRS:-/etc/xdg}" ;;
+esac
+# Nothing here reports to systemd or gnome-session. A NOTIFY_SOCKET would
+# also make the session scripts take the managed-session paths. The rest
+# would point at the other session.
+unset NOTIFY_SOCKET DESKTOP_AUTOSTART_ID GNOME_DESKTOP_SESSION_ID \
+      SESSION_MANAGER I3SOCK SWAYSOCK
+
+# shellcheck source=/dev/null
+source /usr/lib/regolith/regolith-session-common.sh
+import_environment_d
+
+REGOLITH_SESSION_DIR=$(mktemp -d "$XDG_RUNTIME_DIR/regolith-session.XXXXXX") || exit 1
+export REGOLITH_SESSION_DIR
+
+SERVICE_PIDS=()
+WM_PID=
+TORN_DOWN=
+
+# The session's live processes, other than this shell and its subshells: its
+# process group, and this user's processes that have this session's
+# REGOLITH_SESSION_DIR in their environment. Programs started from the window
+# manager have sessions of their own; in a managed session systemd stops them
+# with the window manager's service, here they are found by the variable.
+session_members() {
+    local dir stat state pgrp var
+    for dir in /proc/[0-9]*; do
+        [ "${dir#/proc/}" != $$ ] && [ "${dir#/proc/}" != "$BASHPID" ] && [ -O "$dir" ] || continue
+        read -r stat 2>/dev/null < "$dir/stat" || continue
+        stat=${stat##*) }
+        read -r state _ pgrp _ <<< "$stat"
+        [ "$state" != Z ] || continue
+        if [ "$pgrp" = $$ ]; then
+            echo "${dir#/proc/}"
+            continue
+        fi
+        while IFS= read -r -d '' var; do
+            if [ "$var" = "REGOLITH_SESSION_DIR=$REGOLITH_SESSION_DIR" ]; then
+                echo "${dir#/proc/}"
+                break
+            fi
+        done 2>/dev/null < "$dir/environ"
+    done
+}
+
+# The pid of a child of <parent> running <command>
+child_pid() { # child_pid <parent> <command>
+    local dir stat
+    for dir in /proc/[0-9]*; do
+        read -r stat 2>/dev/null < "$dir/stat" || continue
+        if [[ "$stat" =~ ^[0-9]+\ \((.*)\)\ .\ ([0-9]+)\  ]] \
+           && [ "${BASH_REMATCH[1]}" = "$2" ] && [ "${BASH_REMATCH[2]}" = "$1" ]; then
+            echo "${dir#/proc/}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Stop everything the session started (see session_members): the window
+# manager, the services, the bus, what they started in turn, and the
+# programs started from the window manager. They get 5 seconds after
+# SIGTERM, as the managed session's units do.
+teardown() {
+    local i left
+    trap '' TERM INT HUP
+    [ -z "$TORN_DOWN" ] || return 0
+    TORN_DOWN=1
+
+    kill -TERM -- -$$ 2>/dev/null
+    for ((i = 0; i < 50; i++)); do
+        left=$(session_members)
+        [ -n "$left" ] || break
+        # shellcheck disable=SC2086
+        [ "$i" != 0 ] || kill -TERM $left 2>/dev/null
+        sleep 0.1
+    done
+    # shellcheck disable=SC2046
+    kill -KILL $(session_members) 2>/dev/null
+    wait 2>/dev/null
+    rm -rf "$REGOLITH_SESSION_DIR"
+}
+
+trap teardown EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
+
+# Run <command> and start it again when it fails, as a unit with
+# Restart=on-failure (or always) would, up to 5 starts in 10 seconds.
+# Exits by SIGTERM, SIGINT and SIGPIPE are clean, as for systemd.
+supervise() { # supervise <name> always|on-failure <command...>
+    local name=$1 policy=$2 child rc starts=()
+    shift 2
+    trap 'kill -TERM $child 2>/dev/null; exit 143' TERM
+    while :; do
+        starts+=("$SECONDS")
+        "$@" &
+        child=$!
+        wait "$child"
+        rc=$?
+        case "$policy:$rc" in
+            on-failure:0 | on-failure:130 | on-failure:141 | on-failure:143)
+                return 0 ;;
+        esac
+        if [ ${#starts[@]} -ge 5 ] && [ $((SECONDS - starts[-5])) -le 10 ]; then
+            log "$name keeps exiting ($rc), not starting it again"
+            return 1
+        fi
+        # Wait first: when the window manager has exited, the session is
+        # ending and stops this before it starts the service again
+        sleep 1 &
+        wait $!
+        log "$name exited ($rc), starting it again"
+    done
+}
+
+start_service() { # start_service <name> always|on-failure <command...>
+    if ! command -v "$3" > /dev/null; then
+        log "$3 is not installed, not starting $1"
+        return 1
+    fi
+    supervise "$@" < /dev/null &
+    SERVICE_PIDS+=($!)
+}
+
+bus_name_has_owner() {
+    dbus-send --session --print-reply=literal --reply-timeout=1000 \
+        --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+        org.freedesktop.DBus.NameHasOwner "string:$1" 2>/dev/null | grep -qw true
+}
+
+wait_for_bus_name() { # wait_for_bus_name <name> <seconds>
+    local i
+    for ((i = 0; i < $2 * 10; i++)); do
+        bus_name_has_owner "$1" && return 0
+        sleep 0.1
+    done
+    log "$1 did not appear on the session bus"
+    return 1
+}
+
+# The command line that starts a session component, from its desktop file
+# (as gnome-session finds it) or else from its systemd user unit
+component_command() { # component_command <id>
+    local id=$1 dir file line
+    local IFS=:
+    for dir in "${XDG_DATA_HOME:-$HOME/.local/share}" ${XDG_DATA_DIRS:-/usr/local/share:/usr/share}; do
+        file=$dir/applications/$id.desktop
+        [ -f "$file" ] || continue
+        line=$(sed -n 's/^Exec=//p' "$file" | head -n 1)
+        if [ -n "$line" ]; then
+            echo "${line//%[a-zA-Z]/}"
+            return 0
+        fi
+    done
+    for dir in /etc/systemd/user /usr/lib/systemd/user; do
+        file=$dir/$id.service
+        [ -f "$file" ] || continue
+        line=$(sed -n 's/^ExecStart=[-@:+!]*//p' "$file" | head -n 1)
+        if [ -n "$line" ]; then
+            echo "$line"
+            return 0
+        fi
+    done
+    return 1
+}
+
+start_component() { # start_component <id>
+    local line words
+    if ! line=$(component_command "$1"); then
+        log "no command found for $1, skipping it"
+        return 1
+    fi
+    read -r -a words <<< "$line"
+    start_service "$1" on-failure "${words[@]}"
+}
+
+required_components() {
+    sed -n 's/^RequiredComponents=//p' \
+        "/usr/share/gnome-session/sessions/$SESSION_NAME.session" | tr ';' '\n'
+}
+
+start_bus() {
+    local i bus_pid
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$REGOLITH_SESSION_DIR/bus"
+    dbus-daemon --session --nofork --nopidfile --address="$DBUS_SESSION_BUS_ADDRESS" < /dev/null &
+    bus_pid=$!
+    for ((i = 0; i < 50; i++)); do
+        if [ -S "$REGOLITH_SESSION_DIR/bus" ]; then
+            return 0
+        fi
+        kill -0 "$bus_pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    log "could not start a D-Bus session bus"
+    return 1
+}
+
+start_trawld() {
+    command -v trawld > /dev/null || return 0
+    start_service trawld always trawld
+    wait_for_bus_name org.regolith.Trawl 5
+}
+
+# X11: GNOME Flashback first (gsd-xsettings takes the display scale from it),
+# then the rest of what the session file requires and what its systemd
+# target pulls in besides, then the window manager once gsd-xsettings runs.
+start_x11_services() {
+    local id
+    if required_components | grep -qx gnome-flashback; then
+        start_component gnome-flashback && wait_for_bus_name org.gnome.Shell 5
+    fi
+    for id in $(required_components) gnome-flashback-idle-monitor gnome-flashback-polkit; do
+        case "$id" in
+            gnome-flashback | "$SESSION_NAME" | "") continue ;;
+        esac
+        start_component "$id"
+    done
+    wait_for_bus_name org.gnome.SettingsDaemon.XSettings 5
+}
+
+# sway chooses its Wayland and Xwayland displays when it starts. Have it run
+# --dump-env, which writes them, and its IPC socket, to the session directory.
+discover_wm_environment() {
+    local sway_pid="" sock i line
+    for ((i = 0; i < 300; i++)); do
+        kill -0 "$WM_PID" 2>/dev/null || return 1
+        if [ -z "$sway_pid" ]; then
+            sway_pid=$(child_pid "$WM_PID" sway) || sway_pid=""
+        fi
+        sock=$XDG_RUNTIME_DIR/sway-ipc.$(id -u).$sway_pid.sock
+        if [ -n "$sway_pid" ] && [ -S "$sock" ] \
+           && swaymsg -s "$sock" exec "$0 --dump-env" > /dev/null 2>&1; then
+            break
+        fi
+        sleep 0.1
+    done
+    for ((i = 0; i < 50; i++)); do
+        [ -f "$REGOLITH_SESSION_DIR/wm-env" ] && break
+        sleep 0.1
+    done
+    [ -f "$REGOLITH_SESSION_DIR/wm-env" ] || return 1
+    while IFS= read -r line; do
+        case "$line" in
+            WAYLAND_DISPLAY=?* | DISPLAY=?* | SWAYSOCK=?* | I3SOCK=?*) export "${line?}" ;;
+        esac
+    done < "$REGOLITH_SESSION_DIR/wm-env"
+    [ -n "${WAYLAND_DISPLAY-}" ]
+}
+
+# sway: the services that regolith-wayland.target and the sway
+# configuration's gnome-session-x11-services-ready.target start
+start_sway_services() {
+    local line
+    start_service regolith-powerd on-failure regolith-powerd
+    start_service regolith-inputd on-failure regolith-inputd
+    if command -v regolith-displayd > /dev/null; then
+        start_service regolith-displayd on-failure \
+            sh -c 'regolith-displayd-init && exec regolith-displayd'
+        wait_for_bus_name org.gnome.Mutter.DisplayConfig 5
+    fi
+    # kanshi re-reads its configuration on SIGHUP (regolith-sway-kanshi-reload),
+    # older versions exit instead and are started again
+    start_service kanshi on-failure kanshi -c "$HOME/.config/regolith3/kanshi/config"
+    if [ -n "${DISPLAY-}" ] && [ "$(trawlcat wm.xwayland.mode force)" = force ] \
+       && line=$(component_command org.gnome.SettingsDaemon.XSettings); then
+        # shellcheck disable=SC2086
+        start_service gsd-xsettings on-failure $line
+    fi
+}
+
+start_bus || exit 1
+start_trawld
+[ "$XDG_SESSION_TYPE" = x11 ] && start_x11_services
+
+"$WM_LAUNCHER" < /dev/null &
+WM_PID=$!
+
+if [ "$XDG_SESSION_TYPE" = wayland ]; then
+    if discover_wm_environment; then
+        start_sway_services
+    else
+        log "could not read the environment of sway, not starting its services"
+    fi
+fi
+
+while kill -0 "$WM_PID" 2>/dev/null; do
+    wait "$WM_PID"
+    rc=$?
+done
+WM_PID=
+
+action=$(cat "$REGOLITH_SESSION_DIR/quit-action" 2>/dev/null)
+teardown
+case "$action" in
+    reboot) systemctl reboot ;;
+    power-off) systemctl poweroff ;;
+esac
+exit "${rc:-0}"
