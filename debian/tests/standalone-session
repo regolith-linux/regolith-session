@@ -1,0 +1,791 @@
+#!/bin/bash
+# Two Regolith sessions of one user, as when the user is logged in and then
+# starts a second session from a text console: two Xvfb + i3 sessions (the
+# second through xinit, as startx does), then two headless sway sessions.
+#
+# The first session stands for the one the display manager started. It runs
+# on the user's D-Bus session bus ($XDG_RUNTIME_DIR/bus), and its window
+# manager configuration writes into the user's service manager. There is no
+# systemd user manager here, so stand-ins keep the manager's environment and
+# started units, and record every call: systemctl on PATH (it answers that
+# graphical-session.target is active), and org.freedesktop.systemd1 and
+# org.gnome.SessionManager on the user bus.
+#
+# The second session starts through the launcher, which has to notice the
+# first one and start a standalone session. Checked:
+#  - it never changes the service manager's environment or units, never
+#    calls the stand-ins on the user bus, and runs no systemctl other than the
+#    is-active query;
+#  - none of its processes is connected to the user bus, whose names and
+#    activation environment stay the same; it has a bus of its own with its
+#    own services (trawld, GNOME Flashback and gsd-xsettings, or the Regolith
+#    daemons, kanshi and gsd-xsettings for Xwayland), bound to its display;
+#  - programs started from either session open on that session's display, and
+#    D-Bus-activated ones get that session's display;
+#  - its logout key's command ends it, all of its processes and its bus are
+#    gone afterwards (also a service its bus started that would outlive the
+#    bus, and a program started from the window manager that doesn't use
+#    the display), and the first session runs on unchanged.
+# Then, for the launchers: without a service manager a gnome-session on the
+# user bus also counts as a running session, --standalone asks for a
+# standalone session, the reboot key ends the session and then reboots, and
+# without any of these the launchers run gnome-session as before.
+
+set -u
+
+if ! grep -qs REGOLITH_SESSION_MODE /usr/share/regolith/i3/config.d/10_dbus-activation \
+   || ! grep -qs REGOLITH_SESSION_MODE /usr/bin/regolith-sway-publish-display-env; then
+    echo "SKIP: the installed window manager configurations (regolith-wm-config) have no standalone mode"
+    exit 77
+fi
+
+TIMEOUT=45
+failures=0
+GROUPS_STARTED=()
+PIDS_STARTED=()
+
+# Short: socket paths live below it
+T=$(mktemp -d /tmp/standalone.XXXXXX)
+# dbus-daemon finds ~/.local/share/dbus-1/services through the password
+# database, not HOME, so set XDG_DATA_HOME
+export HOME=$T/home XDG_RUNTIME_DIR=$T/run XDG_DATA_HOME=$T/home/.local/share
+RECORD=$T/record
+STATE=$T/state
+unset DISPLAY WAYLAND_DISPLAY SWAYSOCK I3SOCK NOTIFY_SOCKET REGOLITH_SESSION_MODE \
+      REGOLITH_SESSION_DIR DBUS_SESSION_BUS_ADDRESS XDG_SESSION_TYPE \
+      XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_CONFIG_DIRS DESKTOP_AUTOSTART_ID \
+      WLR_BACKENDS WLR_RENDERER
+
+cleanup() {
+    local p
+    for p in "${GROUPS_STARTED[@]}"; do kill -TERM -- "-$p" 2>/dev/null; done
+    for p in "${PIDS_STARTED[@]}"; do kill -TERM "$p" 2>/dev/null; done
+    sleep 1
+    for p in "${GROUPS_STARTED[@]}"; do kill -KILL -- "-$p" 2>/dev/null; done
+    for p in "${PIDS_STARTED[@]}"; do kill -KILL "$p" 2>/dev/null; done
+    wait 2>/dev/null
+    if [ $failures -ne 0 ]; then
+        for p in "$T"/*.log; do
+            echo "--- ${p##*/} (end)"
+            grep -v '^dbus-daemon\[' "$p" | tail -n 25
+        done
+    fi
+    rm -rf "$T"
+}
+trap cleanup EXIT
+
+ok() { echo "ok: $*"; }
+fail() { echo "FAIL: $*"; failures=$((failures + 1)); }
+check() { # check <description> <command...>
+    local what=$1
+    shift
+    if "$@"; then ok "$what"; else fail "$what"; return 1; fi
+}
+
+wait_for() { # wait_for <what> <command...>
+    local what=$1 deadline=$((SECONDS + TIMEOUT))
+    shift
+    until "$@"; do
+        if [ $SECONDS -ge $deadline ]; then
+            echo "timed out waiting for $what"
+            return 1
+        fi
+        sleep 0.2
+    done
+}
+
+# Wait until nothing has been recorded for two seconds
+settle() {
+    local last=-1 now same=0
+    while [ $same -lt 10 ]; do
+        now=$(stat -c %s "$RECORD")
+        if [ "$now" = "$last" ]; then same=$((same + 1)); else same=0; last=$now; fi
+        sleep 0.2
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Fixture
+# ---------------------------------------------------------------------------
+mkdir -p "$HOME/.config/regolith3/flags" "$XDG_DATA_HOME/dbus-1/services" \
+    "$XDG_RUNTIME_DIR" "$T/bin" "$T/vbin" "$STATE"
+chmod 700 "$XDG_RUNTIME_DIR"
+# The user's service manager runs (dbus-update-activation-environment
+# --systemd looks for this), and its graphical-session.target is active
+mkdir "$XDG_RUNTIME_DIR/systemd"
+touch "$STATE/graphical-active"
+: > "$RECORD"
+echo '{}' > "$STATE/manager-env.json"
+: > "$STATE/manager-units"
+
+cat > "$T/manager.py" <<EOF
+# The service manager's state, shared by the systemctl and D-Bus stand-ins
+import fcntl, json, os
+STATE = "$STATE"
+RECORD = "$RECORD"
+
+def caller_tag(pid=None):
+    try:
+        with open(f"/proc/{pid or os.getpid()}/environ", "rb") as f:
+            for item in f.read().split(b"\0"):
+                if item.startswith(b"TEST_SESSION="):
+                    return item.split(b"=", 1)[1].decode()
+    except OSError:
+        pass
+    return "-"
+
+def record(line):
+    with open(RECORD, "a") as f:
+        f.write(line + "\n")
+
+def update(env_set=None, env_unset=(), start=(), stop=()):
+    with open(STATE + "/lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with open(STATE + "/manager-env.json") as f:
+            env = json.load(f)
+        with open(STATE + "/manager-units") as f:
+            units = f.read().split()
+        for name in env_unset:
+            env.pop(name, None)
+        env.update(env_set or {})
+        units += [u for u in start if u not in units]
+        units = [u for u in units if u not in stop]
+        with open(STATE + "/manager-env.json", "w") as f:
+            json.dump(env, f, sort_keys=True, indent=0)
+        with open(STATE + "/manager-units", "w") as f:
+            f.write("".join(u + "\n" for u in units))
+EOF
+
+cat > "$T/bin/systemctl" <<EOF
+#!/usr/bin/python3
+import os, sys
+sys.path.insert(0, "$T")
+import manager
+
+args = sys.argv[1:]
+manager.record(f"{manager.caller_tag()} systemctl {' '.join(args)}")
+words = [a for a in args if not a.startswith("-")]
+verb, names = (words[0], words[1:]) if words else ("", [])
+if verb == "is-active":
+    active = os.path.exists(manager.STATE + "/graphical-active")
+    sys.exit(0 if active and names == ["graphical-session.target"] else 3)
+if verb == "import-environment":
+    manager.update(env_set={n: os.environ[n] for n in names if n in os.environ})
+elif verb == "set-environment":
+    manager.update(env_set=dict(kv.split("=", 1) for kv in names))
+elif verb == "unset-environment":
+    manager.update(env_unset=names)
+elif verb in ("start", "restart", "reload-or-restart", "try-restart"):
+    manager.update(start=names)
+elif verb == "stop":
+    manager.update(stop=names)
+EOF
+
+cat > "$T/fakes.py" <<EOF
+# org.freedesktop.systemd1 and org.gnome.SessionManager on the user bus
+import sys
+sys.path.insert(0, "$T")
+import manager
+from gi.repository import Gio, GLib
+
+NODES = {
+    "org.gnome.SessionManager": ("/org/gnome/SessionManager", """<node>
+      <interface name="org.gnome.SessionManager">
+        <method name="Setenv"><arg type="s" direction="in"/><arg type="s" direction="in"/></method>
+        <method name="RegisterClient"><arg type="s" direction="in"/><arg type="s" direction="in"/>
+          <arg type="o" direction="out"/></method>
+        <method name="Logout"><arg type="u" direction="in"/></method>
+      </interface></node>"""),
+    "org.freedesktop.systemd1": ("/org/freedesktop/systemd1", """<node>
+      <interface name="org.freedesktop.systemd1.Manager">
+        <method name="SetEnvironment"><arg type="as" direction="in"/></method>
+        <method name="UnsetEnvironment"><arg type="as" direction="in"/></method>
+        <method name="UnsetAndSetEnvironment">
+          <arg type="as" direction="in"/><arg type="as" direction="in"/></method>
+        <method name="StartUnit">
+          <arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="o" direction="out"/></method>
+      </interface></node>"""),
+}
+
+def call(conn, sender, path, iface, method, params, invocation):
+    pid = conn.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                         "GetConnectionUnixProcessID", GLib.Variant("(s)", (sender,)),
+                         GLib.VariantType("(u)"), 0, -1, None).unpack()[0]
+    args = params.unpack()
+    manager.record(f"{manager.caller_tag(pid)} bus {method} {args!r}")
+    if method == "SetEnvironment":
+        manager.update(env_set=dict(a.split("=", 1) for a in args[0]))
+    elif method == "UnsetEnvironment":
+        manager.update(env_unset=args[0])
+    elif method == "UnsetAndSetEnvironment":
+        manager.update(env_unset=args[0], env_set=dict(a.split("=", 1) for a in args[1]))
+    elif method == "Setenv":
+        manager.update(env_set={args[0]: args[1]})
+    if method == "StartUnit":
+        manager.update(start=[args[0]])
+        invocation.return_value(GLib.Variant("(o)", ("/org/freedesktop/systemd1/job/1",)))
+    elif method == "RegisterClient":
+        invocation.return_value(GLib.Variant("(o)", ("/org/gnome/SessionManager/Client1",)))
+    else:
+        invocation.return_value(None)
+
+def acquired(conn, name):
+    path, xml = NODES[name]
+    register = getattr(conn, "register_object_with_closures2", conn.register_object)
+    register(path, Gio.DBusNodeInfo.new_for_xml(xml).interfaces[0], call, None, None)
+
+for name in NODES:
+    Gio.bus_own_name(Gio.BusType.SESSION, name, Gio.BusNameOwnerFlags.NONE, None, acquired, None)
+GLib.MainLoop().run()
+EOF
+
+# Named kanshi, so that pgrep -x kanshi finds it. With KANSHI_EXIT_ON_HUP it
+# behaves as older kanshi versions, which exit on SIGHUP.
+cat > "$T/bin/kanshi" <<EOF
+#!/usr/bin/python3
+import os, signal, sys, time
+sys.path.insert(0, "$T")
+import manager
+tag, wl = manager.caller_tag(), os.environ.get("WAYLAND_DISPLAY", "")
+manager.record(f"{tag} kanshi start {wl} {' '.join(sys.argv[1:])}")
+def hup(*_):
+    manager.record(f"{tag} kanshi SIGHUP {wl}")
+    if os.environ.get("KANSHI_EXIT_ON_HUP"):
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGHUP)
+signal.signal(signal.SIGHUP, hup)
+while True:
+    time.sleep(1)
+EOF
+
+cat > "$T/bin/gnome-session" <<EOF
+#!/bin/sh
+echo "\${TEST_SESSION:--} gnome-session \$* mode=\${REGOLITH_SESSION_MODE-}" >> "$RECORD"
+EOF
+
+# A D-Bus-activated program: reports the environment the bus gives it. It
+# takes its name before it exits: dbus-daemon 1.16 never completes the
+# activation of a service that exits without it, and later activations of
+# the name then wait for that one.
+cat > "$T/bin/env-probe" <<EOF
+#!/usr/bin/python3
+import os
+from gi.repository import Gio, GLib
+with open("$T/probe-env.tmp", "w") as f:
+    f.write("".join(f"{k}={v}\\n" for k, v in os.environ.items()))
+os.rename("$T/probe-env.tmp", "$T/probe-env")
+loop = GLib.MainLoop()
+Gio.bus_own_name(Gio.BusType.STARTER, "org.regolith.Test.EnvProbe", Gio.BusNameOwnerFlags.NONE,
+                 None, lambda c, n: GLib.timeout_add(200, loop.quit), lambda c, n: loop.quit())
+GLib.timeout_add(5000, loop.quit)
+loop.run()
+EOF
+cat > "$XDG_DATA_HOME/dbus-1/services/org.regolith.Test.EnvProbe.service" <<EOF
+[D-BUS Service]
+Name=org.regolith.Test.EnvProbe
+Exec=$T/bin/env-probe
+EOF
+
+# A D-Bus-activated service that keeps running when its bus goes away, as a
+# hung service would: only stopping the session's process group ends it
+cat > "$T/bin/linger" <<EOF
+#!/usr/bin/python3
+import os, time
+from gi.repository import Gio, GLib
+conn = Gio.bus_get_sync(Gio.BusType.STARTER, None)
+conn.set_exit_on_close(False)
+conn.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName",
+               GLib.Variant("(su)", ("org.regolith.Test.Linger", 0)), None, 0, -1, None)
+with open("$T/linger.tmp", "w") as f:
+    f.write(str(os.getpid()))
+os.rename("$T/linger.tmp", "$T/linger")
+while True:
+    time.sleep(1)
+EOF
+cat > "$XDG_DATA_HOME/dbus-1/services/org.regolith.Test.Linger.service" <<EOF
+[D-BUS Service]
+Name=org.regolith.Test.Linger
+Exec=$T/bin/linger
+EOF
+
+# For the launcher cases: a window manager script that records its
+# environment and, with VARIANT_QUIT, runs the quit helper as the reboot key
+# would; i3-msg only records
+cat > "$T/vbin/regolith-session-x11" <<EOF
+#!/bin/sh
+env > "$T/variant-wm.env"
+[ -z "\${VARIANT_QUIT-}" ] || /usr/lib/regolith/regolith-session-quit --no-prompt "\$VARIANT_QUIT"
+EOF
+cat > "$T/vbin/i3-msg" <<EOF
+#!/bin/sh
+echo "\${TEST_SESSION:--} i3-msg \$*" >> "$RECORD"
+EOF
+
+# Output that changes every second, for a window that keeps drawing
+cat > "$T/bin/ticker" <<'EOF'
+#!/bin/sh
+while :; do date; sleep 1; done
+EOF
+
+cat > "$T/tree_has.py" <<'EOF'
+# Exit 0 if the i3/sway tree on stdin has a window with this app_id or
+# X11 instance name
+import json, sys
+name = sys.argv[1]
+def walk(node):
+    props = node.get("window_properties") or {}
+    if node.get("app_id") == name or props.get("instance") == name:
+        return True
+    return any(walk(n) for n in node.get("nodes", []) + node.get("floating_nodes", []))
+sys.exit(0 if walk(json.load(sys.stdin)) else 1)
+EOF
+chmod +x "$T"/bin/* "$T"/vbin/*
+export PATH="$T/bin:$PATH"
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+proc_env() { # proc_env <pid> <variable>
+    tr '\0' '\n' 2>/dev/null < "/proc/$1/environ" | sed -n "s/^$2=//p"
+}
+
+# Live processes that belong to the standalone session in <dir>
+session_pids() {
+    local d st
+    for d in /proc/[0-9]*; do
+        tr '\0' '\n' 2>/dev/null < "$d/environ" | grep -qxF "REGOLITH_SESSION_DIR=$1" || continue
+        read -r st 2>/dev/null < "$d/stat" || continue
+        st=${st##*) }
+        [ "${st%% *}" != Z ] && echo "${d#/proc/}"
+    done
+}
+
+session_pid_of() { # session_pid_of <dir> <command name>
+    local p
+    for p in $(session_pids "$1"); do
+        if [ "$(cat "/proc/$p/comm" 2>/dev/null)" = "$2" ]; then
+            echo "$p"
+            return 0
+        fi
+    done
+    return 1
+}
+
+no_session_pids() { [ -z "$(session_pids "$1")" ]; }
+
+# Whether process <pid> has exited (a child of this shell stays a zombie)
+gone() {
+    local st
+    read -r st 2>/dev/null < "/proc/$1/stat" || return 0
+    st=${st##*) }
+    [ "${st%% *}" = Z ]
+}
+
+bus_call() { # bus_call <address> <method> [args...]
+    local bus=$1 method=$2
+    shift 2
+    dbus-send --bus="$bus" --print-reply --reply-timeout=3000 --dest=org.freedesktop.DBus \
+        /org/freedesktop/DBus "org.freedesktop.DBus.$method" "$@" 2>/dev/null
+}
+
+bus_names() { bus_call "$1" ListNames | sed -n 's/^ *string "\([^:].*\)"$/\1/p' | sort; }
+bus_has() { bus_call "$1" NameHasOwner "string:$2" | grep -q 'boolean true'; }
+bus_owner_pid() { bus_call "$1" GetConnectionUnixProcessID "string:$2" | sed -n 's/^ *uint32 //p'; }
+
+# Processes of the session in <dir> that are connected to the bus <address>
+connected_from_session() { # connected_from_session <address> <dir>
+    local name pid
+    for name in $(bus_call "$1" ListNames | sed -n 's/^ *string "\(:.*\)"$/\1/p'); do
+        pid=$(bus_owner_pid "$1" "$name")
+        [ -n "$pid" ] || continue
+        if tr '\0' '\n' 2>/dev/null < "/proc/$pid/environ" | grep -qxF "REGOLITH_SESSION_DIR=$2"; then
+            echo "$pid $(cat "/proc/$pid/comm" 2>/dev/null)"
+        fi
+    done
+}
+
+# The environment that the bus at <address> gives the programs it starts
+probe_env() {
+    rm -f "$T/probe-env"
+    dbus-send --bus="$1" --print-reply --reply-timeout=5000 --dest=org.regolith.Test.EnvProbe \
+        / org.freedesktop.DBus.Peer.Ping > /dev/null 2>&1
+    wait_for "the activation probe" test -s "$T/probe-env" || return 1
+    grep -E '^(DISPLAY|WAYLAND_DISPLAY|SWAYSOCK|I3SOCK|XDG_CURRENT_DESKTOP|REGOLITH_SESSION_MODE)=' \
+        "$T/probe-env" | sort
+}
+
+# What the second session must not change: the service manager's environment
+# and units, the user bus's names and the environment it starts programs with
+user_side_state() {
+    echo "== service manager environment"
+    cat "$STATE/manager-env.json"
+    echo "== service manager units"
+    cat "$STATE/manager-units"
+    echo "== user bus names"
+    bus_names "$USERBUS"
+    echo "== user bus activation environment"
+    probe_env "$USERBUS"
+}
+
+# Record lines after line <mark>, made by anything else than session 2's
+# is-active query
+calls_since() { # calls_since <mark>
+    tail -n +$(($1 + 1)) "$RECORD" \
+        | grep -vxF "2 systemctl --user --quiet is-active graphical-session.target" \
+        | grep -v '^2 kanshi ' || true
+}
+
+free_display() {
+    local n
+    for n in $(seq 40 99); do
+        [ -e "/tmp/.X11-unix/X$n" ] || [ -e "/tmp/.X$n-lock" ] || { echo "$n"; return 0; }
+    done
+    return 1
+}
+
+x_up() { xset -display "$1" q > /dev/null 2>&1; }
+
+tree_has() { # tree_has <i3-msg|swaymsg> <socket> <name>
+    "$1" -s "$2" -t get_tree 2>/dev/null | python3 "$T/tree_has.py" "$3"
+}
+
+# Have the bus at <address> start the lingering service; prints its pid
+start_linger() {
+    rm -f "$T/linger"
+    dbus-send --bus="$1" --dest=org.regolith.Test.Linger / org.freedesktop.DBus.Peer.Ping
+    wait_for "the lingering service" test -s "$T/linger" || return 1
+    cat "$T/linger"
+}
+
+i3_up() { i3-msg -s "$(DISPLAY=$1 i3 --get-socketpath 2>/dev/null)" -t get_version > /dev/null 2>&1; }
+
+new_session_dir() { # the one standalone session directory
+    local d
+    for d in "$XDG_RUNTIME_DIR"/regolith-session.*; do
+        [ -d "$d" ] && { echo "$d"; return 0; }
+    done
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# The user bus, with the service manager's and gnome-session's stand-ins
+# ---------------------------------------------------------------------------
+USERBUS=unix:path=$XDG_RUNTIME_DIR/bus
+dbus-daemon --session --nofork --nopidfile --address="$USERBUS" > "$T/userbus.log" 2>&1 < /dev/null &
+PIDS_STARTED+=($!)
+wait_for "the user bus" test -S "$XDG_RUNTIME_DIR/bus" || exit 1
+DBUS_SESSION_BUS_ADDRESS=$USERBUS python3 "$T/fakes.py" > "$T/fakes.log" 2>&1 < /dev/null &
+FAKES_PID=$!
+PIDS_STARTED+=("$FAKES_PID")
+wait_for "the stand-ins" bus_has "$USERBUS" org.freedesktop.systemd1 || exit 1
+wait_for "the stand-ins" bus_has "$USERBUS" org.gnome.SessionManager || exit 1
+
+# Common checks once the second session has ended
+after_logout() { # after_logout <wm> <session dir> <mark> <state before> <launcher pid> <linger pid>
+    local wm=$1 dir=$2 mark=$3 before=$4 leader=$5 linger=$6 left
+    check "$wm: the second session ends when its logout command runs" \
+        wait_for "the second session to end" gone "$leader"
+    check "$wm: a service that its bus started and that outlives the bus is stopped" \
+        wait_for "the lingering service to exit" gone "$linger"
+    if wait_for "the second session's processes to exit" no_session_pids "$dir"; then
+        ok "$wm: none of the second session's processes is left"
+    else
+        left=$(for p in $(session_pids "$dir"); do printf ' %s(%s)' "$p" "$(cat "/proc/$p/comm")"; done)
+        fail "$wm: processes of the second session are left:$left"
+    fi
+    check "$wm: the second session's directory and bus are gone" test ! -e "$dir"
+    check "$wm: no trawl temporary files are left in the runtime directory" \
+        eval "! ls '$XDG_RUNTIME_DIR' | grep -q '^trawl_'"
+    left=$(calls_since "$mark")
+    if [ -z "$left" ]; then
+        ok "$wm: nothing reached the service manager or gnome-session after the second session started"
+    else
+        fail "$wm: calls after the second session started (tag = session):"
+        printf '%s\n' "$left" | sed 's/^/    /'
+    fi
+    user_side_state > "$T/state-after"
+    if diff -u "$before" "$T/state-after" > "$T/state-diff"; then
+        ok "$wm: the service manager's environment and units and the user bus are unchanged"
+    else
+        fail "$wm: the user's side changed (- before the second session, + after it):"
+        sed 's/^/    /' "$T/state-diff"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# X11: two Xvfb + i3 sessions
+# ---------------------------------------------------------------------------
+x11_round() {
+    local d1 d2 s1sock s2sock dir mark leader i3pid bus2 p value linger before=$T/x11-before
+    echo "### X11"
+    d1=$(free_display)
+    Xvfb ":$d1" -nolisten tcp -noreset -screen 0 1280x800x24 > "$T/x11-xvfb1.log" 2>&1 < /dev/null &
+    PIDS_STARTED+=($!)
+    wait_for "Xvfb :$d1" x_up ":$d1" || return 1
+
+    # The first session, on the user bus, as gnome-session would start it
+    # after the display manager's Xsession merged the X resources
+    echo 'Xft.dpi: 96' | DISPLAY=":$d1" xrdb -nocpp -merge
+    setsid env TEST_SESSION=1 DISPLAY=":$d1" DBUS_SESSION_BUS_ADDRESS="$USERBUS" \
+        XDG_SESSION_TYPE=x11 XDG_SESSION_DESKTOP=regolith-x11 \
+        XDG_CURRENT_DESKTOP=Regolith:GNOME-Flashback:GNOME \
+        regolith-session-x11 > "$T/x11-session1.log" 2>&1 < /dev/null &
+    GROUPS_STARTED+=($!)
+    wait_for "i3 of the first session" i3_up ":$d1" || return 1
+    s1sock=$(DISPLAY=":$d1" i3 --get-socketpath)
+    i3-msg -s "$s1sock" exec "xmessage -name ms-x11-one first" > /dev/null
+    wait_for "the first session's window" tree_has i3-msg "$s1sock" ms-x11-one || return 1
+    settle
+    DISPLAY=":$d1" xrdb -query > "$T/x11-xrdb1-before"
+    user_side_state > "$before"
+    check "x11: the user bus starts programs on the first session's display" \
+        grep -qxF "DISPLAY=:$d1" "$before"
+    mark=$(wc -l < "$RECORD")
+
+    # The second session, as startx starts it from a text console
+    d2=$(free_display)
+    setsid env TEST_SESSION=2 DBUS_SESSION_BUS_ADDRESS="$USERBUS" XDG_SESSION_TYPE=tty \
+        xinit /usr/bin/regolith-session-x11-launch -- /usr/bin/Xvfb ":$d2" -nolisten tcp \
+        -screen 0 1280x800x24 > "$T/x11-session2.log" 2>&1 < /dev/null &
+    leader=$!
+    GROUPS_STARTED+=("$leader")
+    wait_for "the standalone session" new_session_dir > /dev/null || { fail "x11: the second session is not standalone"; return 1; }
+    dir=$(new_session_dir)
+    wait_for "i3 of the second session" i3_up ":$d2" || { fail "x11: i3 of the second session did not start"; return 1; }
+    s2sock=$(DISPLAY=":$d2" i3 --get-socketpath)
+    i3pid=$(session_pid_of "$dir" i3)
+    bus2=$(proc_env "$i3pid" DBUS_SESSION_BUS_ADDRESS)
+    settle
+
+    check "x11: the launcher ran a standalone session, not gnome-session" \
+        eval "[ '$(proc_env "$i3pid" REGOLITH_SESSION_MODE)' = standalone ] && ! grep -q '^2 gnome-session' '$RECORD'"
+    check "x11: the second session has a bus of its own" \
+        eval "[ -n '$bus2' ] && [ '$bus2' != '$USERBUS' ] && bus_has '$bus2' org.freedesktop.DBus"
+    for p in trawld gnome-flashback gsd-xsettings; do
+        check "x11: the second session runs its own $p on its display and bus" eval \
+            "q=\$(session_pid_of '$dir' $p) && [ \"\$(proc_env \$q DISPLAY)\" = ':$d2' ] && [ \"\$(proc_env \$q DBUS_SESSION_BUS_ADDRESS)\" = '$bus2' ]"
+    done
+    check "x11: gsd-xsettings of the second session serves its bus only" eval \
+        "[ \"\$(bus_owner_pid '$bus2' org.gnome.SettingsDaemon.XSettings)\" = \"\$(session_pid_of '$dir' gsd-xsettings)\" ] && ! bus_has '$USERBUS' org.gnome.SettingsDaemon.XSettings"
+    p=$(connected_from_session "$USERBUS" "$dir")
+    check "x11: no process of the second session is connected to the user bus${p:+ (connected: $p)}" test -z "$p"
+
+    i3-msg -s "$s2sock" exec "xmessage -name ms-x11-two second" > /dev/null
+    i3-msg -s "$s1sock" exec "xmessage -name ms-x11-one-more first" > /dev/null
+    check "x11: a program started from the second session opens on its display" \
+        wait_for "the window" tree_has i3-msg "$s2sock" ms-x11-two
+    check "x11: a program started from the first session opens on its display" \
+        wait_for "the window" tree_has i3-msg "$s1sock" ms-x11-one-more
+    check "x11: neither opens on the other session's display" eval \
+        "! tree_has i3-msg '$s1sock' ms-x11-two && ! tree_has i3-msg '$s2sock' ms-x11-one-more"
+    probe_env "$bus2" > "$T/x11-probe2"
+    check "x11: programs started by the second session's bus get its display" eval \
+        "grep -qxF 'DISPLAY=:$d2' '$T/x11-probe2' && grep -qxF 'I3SOCK=$s2sock' '$T/x11-probe2'" \
+        || sed 's/^/    got: /' "$T/x11-probe2"
+
+    for value in "logout logout" "reboot reboot" "shutdown power-off"; do
+        check "x11: wm.program.${value% *} of the second session ends that session" eval \
+            "[ \"\$(DISPLAY=:$d2 xrescat wm.program.${value% *})\" = '/usr/lib/regolith/regolith-session-quit ${value#* }' ]"
+    done
+    DISPLAY=":$d2" xdotool key super+shift+e
+    check "x11: the logout key asks for confirmation in the second session" \
+        wait_for "i3-nagbar" eval "p=\$(session_pid_of '$dir' i3-nagbar) && tr '\\0' ' ' < /proc/\$p/cmdline | grep -qF 'regolith-session-quit --no-prompt logout'"
+
+    # A program started from i3 that has nothing to do with the display
+    i3-msg -s "$s2sock" exec "sleep 600" > /dev/null
+    linger=$(start_linger "$bus2")
+    check "x11: the lingering service runs in the second session" eval \
+        "[ -n '$linger' ] && [ \"\$(proc_env '$linger' REGOLITH_SESSION_DIR)\" = '$dir' ]"
+    value=$(DISPLAY=":$d2" xrescat wm.program.logout)
+    i3-msg -s "$s2sock" exec "$value --no-prompt" > /dev/null
+    after_logout x11 "$dir" "$mark" "$before" "$leader" "${linger:-0}"
+    check "x11: the first session's i3 still runs, with its windows" eval \
+        "tree_has i3-msg '$s1sock' ms-x11-one && tree_has i3-msg '$s1sock' ms-x11-one-more"
+    DISPLAY=":$d1" xrdb -query > "$T/x11-xrdb1-after"
+    check "x11: the first session's X resources are unchanged" \
+        cmp -s "$T/x11-xrdb1-before" "$T/x11-xrdb1-after"
+}
+
+# ---------------------------------------------------------------------------
+# sway: two headless sessions
+# ---------------------------------------------------------------------------
+sway_env_of() { # sway_env_of <socket> <file>: the environment sway gives its clients
+    rm -f "$2"
+    swaymsg -s "$1" exec "env > $2.tmp && mv $2.tmp $2" > /dev/null
+    wait_for "sway's environment" test -s "$2"
+}
+
+sway_round() {
+    local s1sock s2sock wl1 wl2 x2 dir mark leader swaypid bus2 p q value kanshi1 linger before=$T/sway-before
+    echo "### sway"
+    export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
+    setsid env TEST_SESSION=1 DBUS_SESSION_BUS_ADDRESS="$USERBUS" \
+        XDG_SESSION_TYPE=wayland XDG_SESSION_DESKTOP=regolith-wayland \
+        XDG_CURRENT_DESKTOP=Regolith-Wayland:GNOME:sway \
+        regolith-session-wayland > "$T/sway-session1.log" 2>&1 < /dev/null &
+    GROUPS_STARTED+=($!)
+    wait_for "sway of the first session" eval "ls '$XDG_RUNTIME_DIR' | grep -q '^sway-ipc\..*\.sock$'" || return 1
+    s1sock=$(ls -d "$XDG_RUNTIME_DIR"/sway-ipc.*.sock)
+    wait_for "sway of the first session" eval "swaymsg -s '$s1sock' -t get_version > /dev/null 2>&1" || return 1
+    sway_env_of "$s1sock" "$T/sway1.env" || return 1
+    wl1=$(sed -n 's/^WAYLAND_DISPLAY=//p' "$T/sway1.env")
+    # The first session's kanshi, as regolith-init-kanshi.service runs it
+    setsid env TEST_SESSION=1 WAYLAND_DISPLAY="$wl1" kanshi -c "$HOME/.config/regolith3/kanshi/config" \
+        > "$T/kanshi1.log" 2>&1 < /dev/null &
+    kanshi1=$!
+    GROUPS_STARTED+=("$kanshi1")
+    swaymsg -s "$s1sock" exec "foot --app-id=ms-sway-one sleep 600" > /dev/null
+    wait_for "the first session's window" tree_has swaymsg "$s1sock" ms-sway-one || return 1
+    printf 'regolith.test.marker: session-one\n' > "$T/marker"
+    DBUS_SESSION_BUS_ADDRESS=$USERBUS trawldb --nocpp --merge "$T/marker"
+    settle
+    DBUS_SESSION_BUS_ADDRESS=$USERBUS trawldb --query > "$T/sway-trawl1-before"
+    user_side_state > "$before"
+    check "sway: the user bus starts programs on the first session's display" \
+        grep -qxF "WAYLAND_DISPLAY=$wl1" "$before"
+    mark=$(wc -l < "$RECORD")
+
+    # The second session, from a text console; its kanshi exits on SIGHUP
+    setsid env TEST_SESSION=2 DBUS_SESSION_BUS_ADDRESS="$USERBUS" XDG_SESSION_TYPE=tty \
+        KANSHI_EXIT_ON_HUP=1 regolith-session-wayland-launch > "$T/sway-session2.log" 2>&1 < /dev/null &
+    leader=$!
+    GROUPS_STARTED+=("$leader")
+    wait_for "the standalone session" new_session_dir > /dev/null || { fail "sway: the second session is not standalone"; return 1; }
+    dir=$(new_session_dir)
+    wait_for "sway of the second session" session_pid_of "$dir" sway > /dev/null || return 1
+    swaypid=$(session_pid_of "$dir" sway)
+    s2sock=$XDG_RUNTIME_DIR/sway-ipc.$(id -u).$swaypid.sock
+    wait_for "sway of the second session" eval "swaymsg -s '$s2sock' -t get_version > /dev/null 2>&1" || return 1
+    sway_env_of "$s2sock" "$T/sway2.env" || return 1
+    wl2=$(sed -n 's/^WAYLAND_DISPLAY=//p' "$T/sway2.env")
+    x2=$(sed -n 's/^DISPLAY=//p' "$T/sway2.env")
+    bus2=$(proc_env "$swaypid" DBUS_SESSION_BUS_ADDRESS)
+    wait_for "the second session's kanshi" grep -q "^2 kanshi start $wl2 " "$RECORD"
+    wait_for "the second session's gsd-xsettings" session_pid_of "$dir" gsd-xsettings > /dev/null
+    settle
+
+    check "sway: the launcher ran a standalone session, not gnome-session" eval \
+        "[ '$(proc_env "$swaypid" REGOLITH_SESSION_MODE)' = standalone ] && ! grep -q '^2 gnome-session' '$RECORD'"
+    check "sway: the second session has a bus of its own" \
+        eval "[ -n '$bus2' ] && [ '$bus2' != '$USERBUS' ] && bus_has '$bus2' org.regolith.Trawl"
+    for p in trawld regolith-powerd regolith-inputd regolith-displa; do
+        check "sway: the second session runs its own $p, for its sway and bus" eval \
+            "q=\$(session_pid_of '$dir' $p) && [ \"\$(proc_env \$q DBUS_SESSION_BUS_ADDRESS)\" = '$bus2' ] && { [ $p = trawld ] || { [ \"\$(proc_env \$q WAYLAND_DISPLAY)\" = '$wl2' ] && [ \"\$(proc_env \$q SWAYSOCK)\" = '$s2sock' ]; }; }"
+    done
+    check "sway: regolith-displayd of the second session serves its bus only" eval \
+        "[ \"\$(bus_owner_pid '$bus2' org.gnome.Mutter.DisplayConfig)\" = \"\$(session_pid_of '$dir' regolith-displa)\" ] && ! bus_has '$USERBUS' org.gnome.Mutter.DisplayConfig"
+    check "sway: the second session runs gsd-xsettings for its Xwayland display ($x2)" eval \
+        "[ -n '$x2' ] && q=\$(session_pid_of '$dir' gsd-xsettings) && [ \"\$(proc_env \$q DISPLAY)\" = '$x2' ] && [ \"\$(bus_owner_pid '$bus2' org.gnome.SettingsDaemon.XSettings)\" = \"\$q\" ]"
+    check "sway: the second session runs kanshi with its configuration, for its display" \
+        grep -qxF "2 kanshi start $wl2 -c $HOME/.config/regolith3/kanshi/config" "$RECORD"
+    p=$(connected_from_session "$USERBUS" "$dir")
+    check "sway: no process of the second session is connected to the user bus${p:+ (connected: $p)}" test -z "$p"
+
+    q=$(wc -l < "$RECORD")
+    swaymsg -s "$s2sock" reload > /dev/null
+    check "sway: a reload of the second session signals its kanshi, which starts again after exiting" \
+        wait_for "kanshi" eval "tail -n +$((q + 1)) '$RECORD' | grep -A100 -xF '2 kanshi SIGHUP $wl2' | grep -q '^2 kanshi start $wl2 '"
+    check "sway: the first session's kanshi is not signalled" eval "! grep -q '^1 kanshi SIGHUP' '$RECORD'"
+
+    swaymsg -s "$s2sock" exec "foot --app-id=ms-sway-two sleep 600" > /dev/null
+    # An X11 window that keeps drawing: wlroots 0.19 maps an Xwayland window
+    # whose surface it associates after the first commit only on the next one
+    swaymsg -s "$s2sock" exec "xterm -name ms-sway-two-x11 -e $T/bin/ticker" > /dev/null
+    swaymsg -s "$s1sock" exec "foot --app-id=ms-sway-one-more sleep 600" > /dev/null
+    check "sway: a program started from the second session opens on its display" \
+        wait_for "the window" tree_has swaymsg "$s2sock" ms-sway-two
+    check "sway: an X11 program started from the second session opens on its Xwayland" \
+        wait_for "the window" tree_has swaymsg "$s2sock" ms-sway-two-x11
+    check "sway: a program started from the first session opens on its display" \
+        wait_for "the window" tree_has swaymsg "$s1sock" ms-sway-one-more
+    check "sway: neither opens on the other session's display" eval \
+        "! tree_has swaymsg '$s1sock' ms-sway-two && ! tree_has swaymsg '$s1sock' ms-sway-two-x11 && ! tree_has swaymsg '$s2sock' ms-sway-one-more"
+    probe_env "$bus2" > "$T/sway-probe2"
+    check "sway: programs started by the second session's bus get its displays" eval \
+        "grep -qxF 'WAYLAND_DISPLAY=$wl2' '$T/sway-probe2' && grep -qxF 'DISPLAY=$x2' '$T/sway-probe2' && grep -qxF 'SWAYSOCK=$s2sock' '$T/sway-probe2'" \
+        || sed 's/^/    got: /' "$T/sway-probe2"
+    check "sway: the first session's trawl resources are untouched" eval \
+        "[ \"\$(DBUS_SESSION_BUS_ADDRESS=$USERBUS trawlcat regolith.test.marker none)\" = session-one ]"
+    for value in "logout logout" "reboot reboot" "shutdown power-off"; do
+        check "sway: wm.program.${value% *} of the second session ends that session" eval \
+            "[ \"\$(DBUS_SESSION_BUS_ADDRESS=$bus2 trawlcat wm.program.${value% *} none)\" = '/usr/lib/regolith/regolith-session-quit ${value#* }' ]"
+    done
+
+    swaymsg -s "$s2sock" exec "sleep 600" > /dev/null
+    linger=$(start_linger "$bus2")
+    check "sway: the lingering service runs in the second session" eval \
+        "[ -n '$linger' ] && [ \"\$(proc_env '$linger' REGOLITH_SESSION_DIR)\" = '$dir' ]"
+    value=$(DBUS_SESSION_BUS_ADDRESS=$bus2 trawlcat wm.program.logout none)
+    swaymsg -s "$s2sock" exec "$value --no-prompt" > /dev/null
+    after_logout sway "$dir" "$mark" "$before" "$leader" "${linger:-0}"
+    check "sway: the second session's sockets are gone" eval \
+        "[ ! -e '$s2sock' ] && [ ! -e '$XDG_RUNTIME_DIR/$wl2' ]"
+    check "sway: the first session's sway still runs, with its windows" eval \
+        "tree_has swaymsg '$s1sock' ms-sway-one && tree_has swaymsg '$s1sock' ms-sway-one-more"
+    DBUS_SESSION_BUS_ADDRESS=$USERBUS trawldb --query > "$T/sway-trawl1-after"
+    check "sway: the first session's trawl resources are unchanged" \
+        cmp -s "$T/sway-trawl1-before" "$T/sway-trawl1-after"
+    check "sway: the first session's kanshi still runs" eval "! gone $kanshi1"
+    unset WLR_BACKENDS WLR_RENDERER WLR_LIBINPUT_NO_DEVICES
+}
+
+# ---------------------------------------------------------------------------
+# The launchers: how they decide, and the reboot key
+# ---------------------------------------------------------------------------
+variant() { # variant <tag> <launcher> [args...]: run a launcher to its end
+    local tag=$1
+    shift
+    rm -f "$T/variant-wm.env"
+    timeout 90 setsid env TEST_SESSION="$tag" PATH="$T/vbin:$PATH" \
+        DBUS_SESSION_BUS_ADDRESS="$USERBUS" XDG_SESSION_TYPE=tty "$@" \
+        > "$T/variant-$tag.log" 2>&1 < /dev/null
+}
+
+variant_was_standalone() {
+    grep -qxF REGOLITH_SESSION_MODE=standalone "$T/variant-wm.env" 2>/dev/null \
+        && ! grep -qxF "DBUS_SESSION_BUS_ADDRESS=$USERBUS" "$T/variant-wm.env"
+}
+
+launcher_round() {
+    local dv
+    echo "### launchers"
+    dv=$(free_display)
+    Xvfb ":$dv" -nolisten tcp -noreset -screen 0 1280x800x24 > "$T/variant-xvfb.log" 2>&1 < /dev/null &
+    PIDS_STARTED+=($!)
+    wait_for "Xvfb :$dv" x_up ":$dv" || return 1
+
+    # No service manager, gnome-session on the user bus; the reboot key
+    rm -f "$STATE/graphical-active"
+    variant dbus env DISPLAY=":$dv" VARIANT_QUIT=reboot regolith-session-x11-launch
+    check "launcher: gnome-session on the user bus counts as a running session" variant_was_standalone
+    check "launcher: the reboot key ends the session, then asks for a reboot" eval \
+        "grep -A100 -xF 'dbus i3-msg exit' '$RECORD' | grep -qxF 'dbus systemctl reboot'"
+
+    # Neither, but --standalone
+    kill "$FAKES_PID"
+    wait "$FAKES_PID" 2>/dev/null
+    wait_for "the stand-ins to go" eval "! bus_has '$USERBUS' org.gnome.SessionManager"
+    variant flag env DISPLAY=":$dv" regolith-session-x11-launch --standalone
+    check "launcher: --standalone starts a standalone session" variant_was_standalone
+    check "launcher: --standalone is not passed on to gnome-session" eval "! grep -q '^flag gnome-session' '$RECORD'"
+
+    # Neither: as before
+    variant none-x11 env DISPLAY=":$dv" regolith-session-x11-launch
+    variant none-wayland regolith-session-wayland-launch
+    check "launcher: without another session, the X11 launcher runs gnome-session as before" \
+        grep -qxF "none-x11 gnome-session --session=regolith-x11 --disable-acceleration-check mode=" "$RECORD"
+    check "launcher: without another session, the Wayland launcher runs gnome-session as before" \
+        grep -qxF "none-wayland gnome-session --session=regolith-wayland --disable-acceleration-check mode=" "$RECORD"
+    check "launcher: and no standalone session is started then" \
+        eval "! new_session_dir > /dev/null && [ ! -e '$T/variant-wm.env' ]"
+}
+
+x11_round || fail "x11: the sessions could not be set up"
+sway_round || fail "sway: the sessions could not be set up"
+launcher_round || fail "launchers: could not be set up"
+
+if [ $failures -ne 0 ]; then
+    echo "$failures check(s) failed"
+    exit 1
+fi
+echo "all checks passed"
