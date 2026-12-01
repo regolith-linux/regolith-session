@@ -89,7 +89,14 @@ Depends: regolith-session-flashback,
          xterm,
          xwayland,
          foot,
-         fonts-dejavu-core
+         fonts-dejavu-core,
+         dconf-cli,
+         dconf-service,
+         gnome-keyring,
+         libsecret-tools,
+         gvfs-daemons,
+         libglib2.0-bin,
+         xdg-desktop-portal
 Restrictions: allow-stderr, skippable
 
 Tests: initial-setup

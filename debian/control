@@ -95,7 +95,10 @@ Package: regolith-session-common
 Architecture: any
 Depends: ${misc:Depends},
     cpp,
-    regolith-resource-loader
+    regolith-resource-loader,
+    python3,
+    python3-gi,
+    gir1.2-glib-2.0
 Breaks: regolith-session (<= 1.1.2),
     regolith-session-flashback (<< 1.2.0~),
     regolith-session-sway (<< 1.2.0~)
