@@ -47,6 +47,17 @@ Depends: regolith-session-flashback,
          x11-xserver-utils
 Restrictions: allow-stderr
 
+Tests: gnome-session-register
+Depends: regolith-session-flashback,
+         regolith-session-sway,
+         dbus,
+         libglib2.0-bin,
+         python3-gi,
+         gir1.2-glib-2.0,
+         xvfb,
+         x11-xserver-utils
+Restrictions: allow-stderr
+
 Tests: initial-setup
 Depends: regolith-session-flashback,
          regolith-session-sway,

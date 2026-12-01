@@ -11,8 +11,11 @@ if [ -z "${NOTIFY_SOCKET-}" ]; then
   trawld&
 
   # Register with gnome-session so that it does not kill the whole session thinking it is dead.
+  # When this fails (AlreadyRegistered, when gnome-session starts us again),
+  # sway must start anyway.
   if [ -n "${DESKTOP_AUTOSTART_ID-}" ]; then
-      dbus-send --print-reply --session --dest=org.gnome.SessionManager "/org/gnome/SessionManager" org.gnome.SessionManager.RegisterClient "string:Regolith-Wayland" "string:$DESKTOP_AUTOSTART_ID"
+      gdbus call --session --dest org.gnome.SessionManager --object-path /org/gnome/SessionManager --method org.gnome.SessionManager.RegisterClient "Regolith-Wayland" "$DESKTOP_AUTOSTART_ID" \
+          || echo "Could not register with gnome-session, continuing"
   fi
 
   # Add the environment.d variables the login environment does not set

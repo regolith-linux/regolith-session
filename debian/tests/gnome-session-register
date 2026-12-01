@@ -1,0 +1,113 @@
+#!/bin/sh
+# Started by gnome-session without systemd, both session scripts register
+# with gnome-session (RegisterClient with DESKTOP_AUTOSTART_ID), or it ends
+# the session as dead. dbus-send is not installed everywhere (Fedora ships it
+# in dbus-tools, which nothing pulls in), so:
+#  1. both scripts register without dbus-send: a dbus-send that fails is put
+#     first on PATH, and a stand-in for gnome-session records the call;
+#  2. when registration fails (AlreadyRegistered), both scripts still start
+#     their window manager.
+# The window managers are stubbed out.
+set -eu
+
+tmp=${AUTOPKGTEST_TMP:-$(mktemp -d)}
+fail=0
+
+export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/xdg"
+mkdir -p "$HOME/.config/regolith3/flags" "$XDG_RUNTIME_DIR" "$tmp/bin"
+chmod 700 "$XDG_RUNTIME_DIR"
+for wm in i3 sway; do
+    printf '#!/bin/sh\ntouch "%s/%s.ran"\n' "$tmp" "$wm" > "$tmp/bin/$wm"
+    chmod +x "$tmp/bin/$wm"
+done
+printf '#!/bin/sh\necho "$*" >> "%s/dbus-send.calls"\necho "dbus-send: command not found" >&2\nexit 127\n' \
+    "$tmp" > "$tmp/bin/dbus-send"
+chmod +x "$tmp/bin/dbus-send"
+
+# org.gnome.SessionManager: record RegisterClient's arguments in
+# $STUB_LOG; answer with a client path, or AlreadyRegistered when
+# STUB_MODE is "error"
+cat > "$tmp/session-manager.py" <<'EOF2'
+import os
+from gi.repository import Gio, GLib
+XML = """<node><interface name="org.gnome.SessionManager">
+<method name="RegisterClient"><arg type="s" direction="in"/>
+<arg type="s" direction="in"/><arg type="o" direction="out"/></method>
+</interface></node>"""
+iface = Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0]
+def call(conn, sender, path, iface_name, method, params, inv):
+    with open(os.environ["STUB_LOG"], "a") as log:
+        log.write("%s %r\n" % (method, params.unpack()))
+    if os.environ.get("STUB_MODE") == "error":
+        inv.return_dbus_error("org.gnome.SessionManager.AlreadyRegistered",
+                              "Unable to register client")
+    else:
+        inv.return_value(GLib.Variant("(o)", ("/org/gnome/SessionManager/Client1",)))
+def acquired(conn, name):
+    conn.register_object("/org/gnome/SessionManager", iface, call, None, None)
+Gio.bus_own_name(Gio.BusType.SESSION, "org.gnome.SessionManager", 0,
+                 acquired, None, None)
+GLib.MainLoop().run()
+EOF2
+
+Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp -noreset \
+    3>"$tmp/display" >"$tmp/xvfb.log" 2>&1 &
+xvfb=$!
+trap 'kill $xvfb 2>/dev/null || true; pkill -u "$(id -u)" -x trawld 2>/dev/null || true' EXIT
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$tmp/display" ] && break; sleep 0.5; done
+display=$(cat "$tmp/display")
+
+# run SCRIPT SESSION_TYPE: on a bus of its own, with the stand-in for
+# gnome-session, as gnome-session starts it without systemd
+cat > "$tmp/run" <<'EOF2'
+#!/bin/sh
+set -eu
+t=$AUTOPKGTEST_TMP
+python3 "$t/session-manager.py" &
+stub=$!
+for _ in $(seq 50); do
+    gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+        --method org.freedesktop.DBus.NameHasOwner org.gnome.SessionManager 2>/dev/null \
+        | grep -q true && break
+    sleep 0.1
+done
+env -u NOTIFY_SOCKET PATH="$t/bin:$PATH" XDG_SESSION_TYPE="$2" \
+    DISPLAY=":$DISPLAY_NUMBER" DESKTOP_AUTOSTART_ID="$AUTOSTART_ID" \
+    timeout 60 "$1" > "$t/session.log" 2>&1 || true
+kill $stub
+EOF2
+chmod +x "$tmp/run"
+
+# check SCRIPT SESSION_TYPE WM NAME MODE AUTOSTART_ID
+check() {
+    rm -f "$tmp/$3.ran" "$tmp/dbus-send.calls" "$tmp/register.log"
+    AUTOPKGTEST_TMP="$tmp" DISPLAY_NUMBER="$display" STUB_LOG="$tmp/register.log" \
+        STUB_MODE="$5" AUTOSTART_ID="$6" dbus-run-session -- "$tmp/run" "$1" "$2"
+    case=$1
+    [ "$5" = error ] && case="$case, registration refused"
+    expected="RegisterClient ('$4', '$6')"
+    if grep -qxF "$expected" "$tmp/register.log" 2>/dev/null; then
+        echo "ok: $case: registered as $4 with the autostart ID"
+    else
+        echo "FAIL: $case: expected \"$expected\", gnome-session got:"
+        sed 's/^/      /' "$tmp/register.log" 2>/dev/null || echo "      nothing"
+        fail=1
+    fi
+    if [ -e "$tmp/dbus-send.calls" ]; then
+        echo "FAIL: $case: ran dbus-send $(cat "$tmp/dbus-send.calls")"
+        fail=1
+    fi
+    if [ -e "$tmp/$3.ran" ]; then
+        echo "ok: $case: $3 started"
+    else
+        echo "FAIL: $case: $3 did not start; the session script's output:"
+        sed 's/^/      /' "$tmp/session.log"
+        fail=1
+    fi
+}
+
+check regolith-session-x11 x11 i3 Regolith-X11 ok 10a5c3f2e9b4d7e1f0
+check regolith-session-wayland wayland sway Regolith-Wayland ok 1064289157
+check regolith-session-x11 x11 i3 Regolith-X11 error 10a5c3f2e9b4d7e1f0
+check regolith-session-wayland wayland sway Regolith-Wayland error 1064289157
+exit $fail
