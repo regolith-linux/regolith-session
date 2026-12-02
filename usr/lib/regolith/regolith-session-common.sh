@@ -70,6 +70,143 @@ clear_wm_sockets() {
     systemctl --user unset-environment I3SOCK SWAYSOCK 2>/dev/null || :
 }
 
+# Regolith sessions use their own dconf profile: a Regolith user database on top
+# of the databases the user's other desktops use, so settings written in
+# Regolith don't show up in plain GNOME. Unchanged keys still read through.
+# (dconf database names allow only letters, digits and underscores.)
+REGOLITH_DCONF_DB="regolith_session"
+REGOLITH_DCONF_PROFILE_HEADER="# Desktop settings of the Regolith sessions, written by regolith-session"
+REGOLITH_DCONF_PLAIN_PREFIX="# DCONF_PROFILE without Regolith: "
+
+# Next to dconf's own runtime profile, so Flatpak apps with dconf access see it
+regolith_dconf_profile_file() {
+    echo "${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/dconf/regolith-session-profile"
+}
+
+# is_regolith_dconf_profile <DCONF_PROFILE>: whether it names Regolith's profile
+is_regolith_dconf_profile() {
+    [[ ${1-} == /* ]] && [ -f "$1" ] \
+        && [ "$(head -n 1 "$1" 2>/dev/null)" == "$REGOLITH_DCONF_PROFILE_HEADER" ]
+}
+
+# regolith_dconf_plain_profile <file>: print the DCONF_PROFILE that Regolith's
+# profile <file> was written for, empty for none
+regolith_dconf_plain_profile() {
+    local line
+    while IFS= read -r line; do
+        if [[ $line == "$REGOLITH_DCONF_PLAIN_PREFIX"* ]]; then
+            line=${line#"$REGOLITH_DCONF_PLAIN_PREFIX"}
+            is_regolith_dconf_profile "$line" || echo "$line"
+            return 0
+        fi
+    done < "$1"
+}
+
+# find_dconf_profile <name>: print the file of the dconf profile <name> as dconf
+# finds it: a path as it is, a name in /etc/dconf/profile and then in the
+# dconf/profile directories of the data directories
+find_dconf_profile() {
+    local name=$1 dir dirs
+    if [[ $name == /* ]]; then
+        [ -e "$name" ] || return 1
+        echo "$name"
+        return 0
+    fi
+    IFS=: read -r -a dirs <<< "${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+    for dir in /etc "${dirs[@]}"; do
+        if [ -n "$dir" ] && [ -e "$dir/dconf/profile/$name" ]; then
+            echo "$dir/dconf/profile/$name"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# plain_dconf_sources <DCONF_PROFILE>: print the database lines of the dconf
+# profile a non-Regolith session would use. Fails if Regolith's database can't
+# be put on top of them (no such profile, no user-db first, or a mandatory one).
+plain_dconf_sources() {
+    local profile=$1 file sources
+    local runtime_profile="${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/dconf/profile"
+    # A mandatory profile: dconf ignores DCONF_PROFILE
+    [ ! -e "/run/dconf/user/$(id -u)" ] || return 1
+    if [ -n "$profile" ]; then
+        file=$(find_dconf_profile "$profile") || return 1
+    elif [ -e "$runtime_profile" ]; then
+        file=$runtime_profile
+    elif ! file=$(find_dconf_profile user); then
+        echo "user-db:user"
+        return 0
+    fi
+    # Just the database lines
+    sources=$(sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+                  -e '/^\(user\|system\|service\|file\)-db:/!d' "$file") \
+        || return 1
+    [[ $sources == user-db:* ]] || return 1
+    echo "$sources"
+}
+
+# use_regolith_settings [--outside-session]: write Regolith's dconf profile and
+# export DCONF_PROFILE pointing at it. With --outside-session (for tools run
+# outside a session) and no DCONF_PROFILE, reuse the last session's profile.
+# Sets REGOLITH_SETTINGS_DB and PLAIN_SETTINGS_DB, both empty if it can't.
+use_regolith_settings() {
+    local file plain=${DCONF_PROFILE-} sources db n=1 profile tmp
+    REGOLITH_SETTINGS_DB="" PLAIN_SETTINGS_DB=""
+    file=$(regolith_dconf_profile_file)
+    if is_regolith_dconf_profile "$plain"; then
+        plain=$(regolith_dconf_plain_profile "$plain")
+    elif [ -z "$plain" ] && [ "${1-}" == "--outside-session" ] \
+         && is_regolith_dconf_profile "$file"; then
+        plain=$(regolith_dconf_plain_profile "$file")
+    fi
+    if ! sources=$(plain_dconf_sources "$plain"); then
+        echo "Regolith's desktop settings can't be kept apart with the dconf profile ${plain:-user}" >&2
+        if [ -n "$plain" ]; then
+            export DCONF_PROFILE="$plain"
+        else
+            unset DCONF_PROFILE
+        fi
+        return 0
+    fi
+    # A name none of the user's own databases has
+    db=$REGOLITH_DCONF_DB
+    while grep -qxF "user-db:$db" <<< "$sources"; do
+        n=$((n + 1))
+        db="${REGOLITH_DCONF_DB}_$n"
+    done
+    profile=$(printf '%s\n' "$REGOLITH_DCONF_PROFILE_HEADER" \
+                  "$REGOLITH_DCONF_PLAIN_PREFIX$plain" "user-db:$db" "$sources")
+    # Replace atomically: clients read it when they start
+    if [ "$(cat "$file" 2>/dev/null)" != "$profile" ]; then
+        (umask 077 && mkdir -p "${file%/*}")
+        tmp=$(mktemp "$file.XXXXXX")
+        echo "$profile" > "$tmp"
+        mv -f "$tmp" "$file"
+    fi
+    export DCONF_PROFILE="$file"
+    REGOLITH_SETTINGS_DB=$db
+    PLAIN_SETTINGS_DB=${sources%%$'\n'*}
+    PLAIN_SETTINGS_DB=${PLAIN_SETTINGS_DB#user-db:}
+}
+
+# skip_dconf_locked_keys <command...>: run <command> (a look's load_look) with
+# "gsettings set" skipping keys an administrator made read-only with a dconf
+# lock (/etc/dconf/db/*.d/locks). Setting one fails and stops the look halfway.
+skip_dconf_locked_keys() {
+    # shellcheck disable=SC2329 # the look's loader calls it
+    gsettings() {
+        if [ "${1-}" == "set" ] && [ "$#" -eq 4 ] \
+           && [ "$(command gsettings writable "$2" "$3" 2>/dev/null)" == "false" ]; then
+            echo "Not setting $2 $3: read-only (dconf lock)" >&2
+            return 0
+        fi
+        command gsettings "$@"
+    }
+    "$@"
+    unset -f gsettings
+}
+
 # Determine where the default i3 and sway config files are
 # Sets I3_CONFIG_FILE and SWAY_CONFIG_FILE
 resolve_default_config_file() {
