@@ -46,7 +46,7 @@ if [ -z "${NOTIFY_SOCKET-}" ]; then
 fi
 
 # --------- Script Main -----------
-use_regolith_settings # Regolith's own desktop settings, kept from the user's other desktops
+use_regolith_settings # Regolith's own dconf settings, apart from plain GNOME's
 clear_wm_sockets    # SWAYSOCK and I3SOCK of an earlier session
 wait_for_xsettings  # Xft.dpi at the display scale, before i3 reads it
 
@@ -62,7 +62,7 @@ if [ ! -e "$UPDATE_FLAG_DIR" ]; then
         # Load the look-specific script that has a function called load_look()
         source "$LOADER_PATH"
         # Call look function to update UI
-        skip_locked_settings load_look
+        skip_dconf_locked_keys load_look
         # Apply the look only once: later logins keep the user's settings,
         # 'regolith-look refresh' or 'regolith-look set' apply it again
         mkdir -p "$UPDATE_FLAG_DIR"

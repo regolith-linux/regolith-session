@@ -40,7 +40,7 @@ cat > "$tmp/run" <<'EOF'
 #!/bin/bash
 set -Eeu -o pipefail
 . /usr/lib/regolith/regolith-session-common.sh
-# The settings of the Regolith sessions, where the login path writes them
+# Regolith's dconf profile, which the login path writes to
 use_regolith_settings
 fail=0
 pids=()

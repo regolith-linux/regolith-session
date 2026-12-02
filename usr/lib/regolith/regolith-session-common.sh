@@ -70,25 +70,15 @@ clear_wm_sockets() {
     systemctl --user unset-environment I3SOCK SWAYSOCK 2>/dev/null || :
 }
 
-# The desktop settings of the Regolith sessions
-#
-# The user's other desktops (plain GNOME, for one) read the same dconf
-# databases as the Regolith sessions, so the look's settings and every change
-# made in a Regolith session would reach them. The Regolith sessions use a
-# dconf profile of their own instead: Regolith's own user database, which
-# takes every write made in them, above the databases that the user's sessions
-# read without Regolith, in their order. Keys Regolith never wrote show the
-# values of those databases, and administrator defaults and locks apply as
-# they do there. The profile is written when it is needed, as the databases
-# below Regolith's depend on the login environment and the system.
-# dconf takes letters, digits and underscores in database names
+# Regolith sessions use their own dconf profile: a Regolith user database on top
+# of the databases the user's other desktops use, so settings written in
+# Regolith don't show up in plain GNOME. Unchanged keys still read through.
+# (dconf database names allow only letters, digits and underscores.)
 REGOLITH_DCONF_DB="regolith_session"
 REGOLITH_DCONF_PROFILE_HEADER="# Desktop settings of the Regolith sessions, written by regolith-session"
 REGOLITH_DCONF_PLAIN_PREFIX="# DCONF_PROFILE without Regolith: "
 
-# The profile lives in dconf's runtime directory, next to dconf's own runtime
-# profile, where sandboxes given dconf access (Flatpak's xdg-run/dconf) find
-# it too. No database can have its name: dconf doesn't take hyphens there.
+# Next to dconf's own runtime profile, so Flatpak apps with dconf access see it
 regolith_dconf_profile_file() {
     echo "${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/dconf/regolith-session-profile"
 }
@@ -132,17 +122,13 @@ find_dconf_profile() {
     return 1
 }
 
-# plain_dconf_sources <DCONF_PROFILE>: print the databases (the user-db: and
-# system-db: lines) of the profile that dconf picks for the user's sessions
-# without Regolith: the profile named by DCONF_PROFILE if it is not empty, else
-# the runtime profile, a "user" profile, or the built-in default. Fails where
-# Regolith's database can't go above them: for a missing named profile, which
-# gives no databases at all, for a profile that does not start with a user
-# database, and with a mandatory profile, which dconf uses whatever
-# DCONF_PROFILE says.
+# plain_dconf_sources <DCONF_PROFILE>: print the database lines of the dconf
+# profile a non-Regolith session would use. Fails if Regolith's database can't
+# be put on top of them (no such profile, no user-db first, or a mandatory one).
 plain_dconf_sources() {
     local profile=$1 file sources
     local runtime_profile="${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/dconf/profile"
+    # A mandatory profile: dconf ignores DCONF_PROFILE
     [ ! -e "/run/dconf/user/$(id -u)" ] || return 1
     if [ -n "$profile" ]; then
         file=$(find_dconf_profile "$profile") || return 1
@@ -152,8 +138,7 @@ plain_dconf_sources() {
         echo "user-db:user"
         return 0
     fi
-    # The sources only, as dconf reads them: no comments, blanks, or lines
-    # dconf ignores
+    # Just the database lines
     sources=$(sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
                   -e '/^\(user\|system\|service\|file\)-db:/!d' "$file") \
         || return 1
@@ -161,18 +146,10 @@ plain_dconf_sources() {
     echo "$sources"
 }
 
-# Use the desktop settings of the Regolith sessions: write Regolith's dconf
-# profile and export DCONF_PROFILE naming it, for this script and everything
-# it starts. The launchers and the session scripts pass it on to the whole
-# session. A DCONF_PROFILE that an earlier Regolith session left behind is
-# replaced by the profile written for the DCONF_PROFILE that session had.
-# --outside-session: for the tools that may run without the session's
-# environment. With no DCONF_PROFILE set, they use the databases that the last
-# Regolith session of the user used.
-# Sets REGOLITH_SETTINGS_DB and PLAIN_SETTINGS_DB, the user databases that the
-# Regolith sessions and the other sessions write. They are empty, and
-# DCONF_PROFILE is left as it was, where Regolith's database can't be put
-# above the user's databases.
+# use_regolith_settings [--outside-session]: write Regolith's dconf profile and
+# export DCONF_PROFILE pointing at it. With --outside-session (for tools run
+# outside a session) and no DCONF_PROFILE, reuse the last session's profile.
+# Sets REGOLITH_SETTINGS_DB and PLAIN_SETTINGS_DB, both empty if it can't.
 use_regolith_settings() {
     local file plain=${DCONF_PROFILE-} sources db n=1 profile tmp
     REGOLITH_SETTINGS_DB="" PLAIN_SETTINGS_DB=""
@@ -200,9 +177,8 @@ use_regolith_settings() {
     done
     profile=$(printf '%s\n' "$REGOLITH_DCONF_PROFILE_HEADER" \
                   "$REGOLITH_DCONF_PLAIN_PREFIX$plain" "user-db:$db" "$sources")
-    # Clients read the profile when they start: replace it in one step
+    # Replace atomically: clients read it when they start
     if [ "$(cat "$file" 2>/dev/null)" != "$profile" ]; then
-        # Private, as dconf makes it
         (umask 077 && mkdir -p "${file%/*}")
         tmp=$(mktemp "$file.XXXXXX")
         echo "$profile" > "$tmp"
@@ -214,16 +190,15 @@ use_regolith_settings() {
     PLAIN_SETTINGS_DB=${PLAIN_SETTINGS_DB#user-db:}
 }
 
-# skip_locked_settings <command...>: run a look's load_look with gsettings
-# leaving out the keys that an administrator locked. They keep the
-# administrator's value, and the loader would stop at the first key it can't
-# write, without applying the rest of the look.
-skip_locked_settings() {
+# skip_dconf_locked_keys <command...>: run <command> (a look's load_look) with
+# "gsettings set" skipping keys an administrator made read-only with a dconf
+# lock (/etc/dconf/db/*.d/locks). Setting one fails and stops the look halfway.
+skip_dconf_locked_keys() {
     # shellcheck disable=SC2329 # the look's loader calls it
     gsettings() {
         if [ "${1-}" == "set" ] && [ "$#" -eq 4 ] \
            && [ "$(command gsettings writable "$2" "$3" 2>/dev/null)" == "false" ]; then
-            echo "Not setting $2 $3: the administrator locked it" >&2
+            echo "Not setting $2 $3: read-only (dconf lock)" >&2
             return 0
         fi
         command gsettings "$@"
