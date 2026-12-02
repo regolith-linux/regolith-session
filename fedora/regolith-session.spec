@@ -31,6 +31,7 @@ Requires:       xdg-terminal-exec
 Requires:       (xrdb and xset and xrandr)
 Requires:       (xorg-x11-server-Xorg and xorg-x11-drv-libinput)
 Requires:       xrescat
+Recommends:     gnome-terminal
 Recommends:     i3-next-workspace
 Recommends:     i3xrocks-battery
 Recommends:     i3xrocks-cpu-usage
@@ -74,12 +75,12 @@ Requires:       trawlcat
 Requires:       trawld
 Requires:       trawldb
 Requires:       wl-clipboard
-Requires:       xorg-x11-server-Xwayland
 Recommends:     sway-audio-idle-inhibit >= 2.0.0
-Recommends:     gnome-terminal
+Recommends:     foot
 Recommends:     regolith-default-settings
 Recommends:     regolith-wm-rofication-ilia
 Recommends:     xdg-desktop-portal-regolith-wayland-config
+Recommends:     xorg-x11-server-Xwayland
 Provides:       regolith-desktop-session
 Conflicts:      regolith-sway-audio-idle-inhibit < 4.11.11~
 
@@ -160,5 +161,5 @@ files for GNOME Flashback releases that still start them from autostart.
 %config(noreplace) /etc/xdg/autostart/gnome-flashback-polkit.desktop
 
 %changelog
-* Fri Nov 20 2026 Joseph Moon <joemoonmeta@meta.com> - 1.3.1-1
+* Wed Dec 02 2026 Joseph Moon <joemoonmeta@meta.com> - 1.3.1-1
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)
