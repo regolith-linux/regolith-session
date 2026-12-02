@@ -16,8 +16,8 @@ if [ "$#" -lt 1 ]; then
     echo "    font set interface|monospace <font> - Use a font, as a Pango font description such as 'Liberation Mono 11'"
     echo "    font reset [interface|monospace] - Use the look's fonts again"
     echo "    font list [monospace] - Display the installed font families, or the fixed-width ones"
-    echo "    separate-gnome [--dry-run] - Move the look's settings that earlier Regolith sessions left in"
-    echo "        the settings GNOME and other desktops share into Regolith's own settings"
+    echo "    separate-gnome [--dry-run] - Move look settings older Regolith versions left in plain GNOME's"
+    echo "        settings into Regolith's own"
     exit 1
 fi
 
@@ -207,7 +207,7 @@ rename_open_workspaces() {
 }
 
 refresh() {
-    # The look's settings go to the Regolith sessions only, also from outside one
+    # Write to Regolith's settings, not plain GNOME's, also outside a session
     use_regolith_settings --outside-session
 
     if [[ ${XDG_SESSION_TYPE-} == "wayland" ]]; then
@@ -235,11 +235,9 @@ refresh() {
     fi
 }
 
-# The resources a login loads, for the look's loader. Where none are loaded,
-# as from another desktop or once a Wayland session has ended, load them from
-# the files as a login does. An X server of another desktop gets its own
-# resources back afterwards, from <saved>: see restore_x_resources.
-# ensure_look_resources <saved>
+# ensure_look_resources <saved>: load Regolith's resources if none are loaded
+# (run from another desktop, or after a sway session), saving the X server's
+# own resources to <saved> first for restore_x_resources
 ensure_look_resources() {
     if [ -n "$($RESOURCE_GETTER regolith.look.loader 2>/dev/null || :)" ]; then
         return 0
@@ -266,51 +264,48 @@ restore_x_resources() {
     fi
 }
 
-# Print "<schema> <key> <value>" for each setting the look's loader writes
-# given the resources, the value as gsettings prints it. The loader runs with
-# its settings going to a scratch key file instead of dconf, and the programs
-# it runs find a dconf command that changes nothing (the default loader's
-# gnome-terminal profile is written with dconf).
+# Print "<schema> <key> <value>" for each setting the look's loader would write,
+# without writing any: it runs against a throwaway keyfile backend and a no-op
+# dconf command in a temporary directory.
 look_settings() {
     local loader
     loader="$($RESOURCE_GETTER regolith.look.loader 2>/dev/null || :)"
     [ -n "$loader" ] || return 0
     (
-        scratch=$(mktemp -d)
+        sandbox=$(mktemp -d)
         # What the loader prints is shown only if it fails
         # shellcheck disable=SC2329 # the trap runs it
         end_look_settings() {
             local status=$?
-            [ "$status" -eq 0 ] || cat "$scratch/loader.log" >&2
-            rm -rf "$scratch"
+            [ "$status" -eq 0 ] || cat "$sandbox/loader.log" >&2
+            rm -rf "$sandbox"
         }
         trap end_look_settings EXIT
-        export GSETTINGS_BACKEND=keyfile XDG_CONFIG_HOME="$scratch"
-        mkdir "$scratch/bin"
-        printf '#!/bin/sh\nexit 0\n' > "$scratch/bin/dconf"
-        chmod +x "$scratch/bin/dconf"
-        export PATH="$scratch/bin:$PATH"
+        export GSETTINGS_BACKEND=keyfile XDG_CONFIG_HOME="$sandbox"
+        # Loaders also call dconf directly (the gnome-terminal profile)
+        mkdir "$sandbox/bin"
+        printf '#!/bin/sh\nexit 0\n' > "$sandbox/bin/dconf"
+        chmod +x "$sandbox/bin/dconf"
+        export PATH="$sandbox/bin:$PATH"
         gsettings() {
             if [ "${1-}" == "set" ]; then
-                printf '%s %s\n' "$2" "$3" >> "$scratch/written"
+                printf '%s %s\n' "$2" "$3" >> "$sandbox/written"
             fi
             command gsettings "$@"
         }
         source "$loader"
-        load_look > "$scratch/loader.log" 2>&1
-        if [ -f "$scratch/written" ]; then
-            awk '!seen[$0]++' "$scratch/written" | while read -r schema key; do
+        load_look > "$sandbox/loader.log" 2>&1
+        if [ -f "$sandbox/written" ]; then
+            awk '!seen[$0]++' "$sandbox/written" | while read -r schema key; do
                 echo "$schema $key $(command gsettings get "$schema" "$key")"
             done
         fi
     )
 }
 
-# Sessions before Regolith had settings of its own wrote the look's settings
-# into the user's own settings, which the user's other desktops read too. Move
-# those still holding what Regolith writes into Regolith's settings: each key
-# the look's loader writes, given the resources, and the text scaling factor
-# set from the user's Xft.dpi. Keys holding anything else stay as they are.
+# Older Regolith sessions wrote the look into the settings plain GNOME reads.
+# Move the keys that still hold the look's values (and the text scaling factor
+# from Xft.dpi) into Regolith's database; leave any the user changed.
 separate_gnome() {
     local dry_run=false arg schema key value path raw paths settings moved=""
     for arg in "$@"; do
@@ -329,29 +324,32 @@ separate_gnome() {
         exit 1
     fi
 
-    scratch=$(mktemp -d)
-    trap 'restore_x_resources "$scratch/xresources" || :; rm -rf "$scratch"' EXIT
-    ensure_look_resources "$scratch/xresources" >&2
+    # Global, for the EXIT trap
+    tmp_dir=$(mktemp -d)
+    saved_xres=$tmp_dir/xresources
+    trap 'restore_x_resources "$saved_xres" || :; rm -rf "$tmp_dir"' EXIT
+    ensure_look_resources "$saved_xres" >&2
     settings=$(look_settings)
-    restore_x_resources "$scratch/xresources"
-    rm -f "$scratch/xresources"
+    restore_x_resources "$saved_xres"
+    rm -f "$saved_xres"
 
-    # The user's own database, and Regolith's, without the databases below
-    # them: the values they hold, regardless of administrator defaults and locks
-    echo "user-db:$PLAIN_SETTINGS_DB" > "$scratch/plain"
-    echo "user-db:$REGOLITH_SETTINGS_DB" > "$scratch/regolith"
+    # One-database dconf profiles, to read and write the user's database and
+    # Regolith's directly, without the system databases under them
+    plain_db_profile=$tmp_dir/plain-db-profile
+    regolith_db_profile=$tmp_dir/regolith-db-profile
+    echo "user-db:$PLAIN_SETTINGS_DB" > "$plain_db_profile"
+    echo "user-db:$REGOLITH_SETTINGS_DB" > "$regolith_db_profile"
     paths=$(gsettings list-schemas --print-paths)
 
-    # A value the user already set in a Regolith session stays: the key only
-    # leaves the user's own settings
+    # Keeps a value the user already set in Regolith
     move_setting() { # move_setting <schema> <key> <path> <value>
         moved+="$1 $2"$'\n'
         echo "$1 $2"
         if ! $dry_run; then
-            if [ -z "$(DCONF_PROFILE="$scratch/regolith" dconf read "$3")" ]; then
-                DCONF_PROFILE="$scratch/regolith" dconf write "$3" "$4"
+            if [ -z "$(DCONF_PROFILE="$regolith_db_profile" dconf read "$3")" ]; then
+                DCONF_PROFILE="$regolith_db_profile" dconf write "$3" "$4"
             fi
-            DCONF_PROFILE="$scratch/plain" dconf reset "$3"
+            DCONF_PROFILE="$plain_db_profile" dconf reset "$3"
         fi
     }
 
@@ -359,9 +357,9 @@ separate_gnome() {
         [ -n "$schema" ] || continue
         path=$(awk -v schema="$schema" '$1 == schema { print $2; exit }' <<< "$paths")
         [ -n "$path" ] || continue
-        raw=$(DCONF_PROFILE="$scratch/plain" dconf read "$path$key")
+        raw=$(DCONF_PROFILE="$plain_db_profile" dconf read "$path$key")
         if [ -n "$raw" ] \
-           && [ "$(DCONF_PROFILE="$scratch/plain" gsettings get "$schema" "$key")" == "$value" ]; then
+           && [ "$(DCONF_PROFILE="$plain_db_profile" gsettings get "$schema" "$key")" == "$value" ]; then
             move_setting "$schema" "$key" "$path$key" "$raw"
         fi
     done <<< "$settings"
@@ -370,7 +368,7 @@ separate_gnome() {
     schema=org.gnome.desktop.interface key=text-scaling-factor
     path=/org/gnome/desktop/interface/$key
     if [ -f "$XFT_DPI_STATE_FILE" ] && ! grep -qxF "$schema $key" <<< "$moved"; then
-        raw=$(DCONF_PROFILE="$scratch/plain" dconf read "$path")
+        raw=$(DCONF_PROFILE="$plain_db_profile" dconf read "$path")
         if [ -n "$raw" ] && same_number "$raw" "$(cat "$XFT_DPI_STATE_FILE")"; then
             move_setting "$schema" "$key" "$path" "$raw"
         fi

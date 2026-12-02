@@ -133,8 +133,7 @@ else
 fi
 
 echo "--- dconf"
-# The settings of the Regolith sessions, which differ from those of the user's
-# other desktops, also from outside a session
+# Report Regolith's settings, not plain GNOME's, also when run outside a session
 use_regolith_settings --outside-session || true
 echo "DCONF_PROFILE=${DCONF_PROFILE-}"
 if is_regolith_dconf_profile "${DCONF_PROFILE-}"; then

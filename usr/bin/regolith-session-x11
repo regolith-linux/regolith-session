@@ -46,7 +46,7 @@ if [ -z "${NOTIFY_SOCKET-}" ]; then
 fi
 
 # --------- Script Main -----------
-use_regolith_settings # Regolith's own desktop settings, kept from the user's other desktops
+use_regolith_settings # Regolith's own dconf settings, apart from plain GNOME's
 clear_wm_sockets    # SWAYSOCK and I3SOCK of an earlier session
 wait_for_xsettings  # Xft.dpi at the display scale, before i3 reads it
 
