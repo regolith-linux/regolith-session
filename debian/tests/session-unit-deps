@@ -9,8 +9,12 @@
 #
 # For each session package, find the units it starts or hard-requires, and
 # check that the package shipping each one is the session package itself,
-# regolith-session-common, or listed in the session package's Depends.
+# regolith-session-common, or one that satisfies the session package's
+# Depends (on rpm systems: its Requires, resolved against what is installed).
 set -eu
+
+. "$(dirname "$0")/lib/packages.sh"
+pkg_detect
 
 unit_dirs="/etc/systemd/user /usr/lib/systemd/user"
 fail=0
@@ -31,12 +35,11 @@ unit_file() {
 
 check() {
     pkg=$1 session=$2
-    depends=$(dpkg-query -W -f '${Depends}' "$pkg" \
-              | tr ',|' '\n\n' | sed 's/(.*//; s/:any//; s/[[:space:]]//g')
+    depends=$(pkg_dependencies "$pkg")
     # gnome-session --session=<session> starts this target ...
     units="gnome-session@$session.target"
     # ... and these are the hard requirements of the package's own units.
-    for f in $(dpkg -L "$pkg" | grep '^/usr/lib/systemd/user/.*\.\(target\|service\|conf\)$'); do
+    for f in $(pkg_files "$pkg" | grep '^/usr/lib/systemd/user/.*\.\(target\|service\|conf\)$'); do
         units="$units $(sed -n 's/^\(Requires\|BindsTo\|Requisite\)=//p' "$f" | tr ' ' '\n')"
     done
     for unit in $(echo "$units" | tr ' ' '\n' | grep . | sort -u); do
@@ -45,7 +48,7 @@ check() {
             fail=1
             continue
         fi
-        owner=$(dpkg -S "$file" 2>/dev/null | sed 's/:.*//' | head -n 1)
+        owner=$(pkg_owner "$file")
         case $owner in
             "$pkg"|regolith-session-common)
                 echo "ok: $pkg: $unit ($file) is shipped by $owner" ;;

@@ -3,6 +3,9 @@
 # regolith-session, plus the dependencies the X11 session needs at runtime.
 set -eu
 
+. "$(dirname "$0")/lib/packages.sh"
+pkg_detect
+
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-${AUTOPKGTEST_TMP:-/tmp}/xdg-runtime}"
 mkdir -p "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
@@ -12,8 +15,8 @@ unit_dirs="/etc/systemd/user /usr/local/lib/systemd/user /usr/lib/systemd/user"
 
 # 1. Every user unit the binary packages ship. A drop-in is verified through
 #    the unit it extends, so the merged configuration is what gets checked.
-units=$(dpkg -L regolith-session-common regolith-session-flashback \
-            regolith-session-flashback-ext regolith-session-sway 2>/dev/null \
+units=$(pkg_files regolith-session-common regolith-session-flashback \
+            regolith-session-flashback-ext regolith-session-sway \
         | sed -n 's|^/usr/lib/systemd/user/||p' \
         | sed -n -e 's|^\([^/]*\)\.d/[^/]*\.conf$|\1|p' \
                  -e 's#^\([^/]*\.\(service\|target\|socket\|timer\|path\)\)$#\1#p' \
