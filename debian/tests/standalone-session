@@ -31,7 +31,9 @@
 #    sessions persist, change signals cross), gnome-keyring, the permission
 #    store and gvfs, and a stand-in for the document portal (FUSE) for file
 #    descriptors both ways, a service's call back to a client and a signal
-#    to one client. The second session runs none of them itself.
+#    to one client. The second session runs none of them itself;
+#  - X11: the keyring's unlock prompt shows on the display of the session
+#    that asked for the secret, and answering it there gets the secret.
 # Then, for the launchers: without a service manager a gnome-session on the
 # user bus also counts as a running session, --standalone asks for a
 # standalone session, the reboot key ends the session and then reboots, and
@@ -798,6 +800,68 @@ bridge_after() { # bridge_after <wm>
         "[ \"\$(DBUS_SESSION_BUS_ADDRESS=$USERBUS timeout 20 secret-tool lookup regolith-test second-$wm)\" = second-$wm ]"
 }
 
+# The keyring's unlock prompt shows on the display of the session that asked
+# for the secret: from the second session on its display, through the
+# bridge and a gcr prompter of its bus; from the first session on the
+# first's, through the user bus's prompter, once the bridge gave the name
+# back. Each prompt is answered by typing the keyring's password into it.
+lock_keyring() {
+    DBUS_SESSION_BUS_ADDRESS=$USERBUS gdbus call --session --dest org.freedesktop.secrets \
+        --object-path /org/freedesktop/secrets --method org.freedesktop.Secret.Service.Lock \
+        "['/org/freedesktop/secrets/collection/login']" > /dev/null
+}
+login_locked() {
+    DBUS_SESSION_BUS_ADDRESS=$USERBUS gdbus call --session --dest org.freedesktop.secrets \
+        --object-path /org/freedesktop/secrets/collection/login \
+        --method org.freedesktop.DBus.Properties.Get org.freedesktop.Secret.Collection Locked \
+        2>/dev/null | grep -q true
+}
+prompt_on() { DISPLAY=$1 xdotool search --onlyvisible --class gcr-prompter > /dev/null 2>&1; }
+answer_prompt() { # answer_prompt <display>
+    DISPLAY=$1 xdotool search --onlyvisible --class gcr-prompter windowactivate --sync > /dev/null 2>&1
+    DISPLAY=$1 xdotool type --delay 50 test
+    DISPLAY=$1 xdotool key Return
+}
+
+prompt_checks() { # prompt_checks <wm> <session dir> <bus2> <first display> <second display>
+    local wm=$1 dir=$2 bus2=$3 d1=$4 d2=$5 lookup p bridge
+    bridge=$(bus_owner_pid "$bus2" ca.desrt.dconf)
+    lock_keyring
+    check "$wm: prompt: the login keyring is locked" login_locked || return 1
+
+    DBUS_SESSION_BUS_ADDRESS=$bus2 timeout 60 secret-tool lookup regolith-test "first-$wm" > "$T/$wm-prompt2" 2>&1 &
+    lookup=$!
+    check "$wm: prompt: a secret asked for in the second session prompts on its display" \
+        wait_for "the prompt on :$d2" prompt_on ":$d2"
+    check "$wm: prompt: not on the first session's display" eval "! prompt_on ':$d1'"
+    p=$(bus_owner_pid "$bus2" org.gnome.keyring.SystemPrompter)
+    check "$wm: prompt: the prompter is the second session's, started by its bus on its display" eval \
+        "[ -n '$p' ] && [ \"\$(cat /proc/$p/comm)\" = gcr-prompter ] && [ \"\$(proc_env '$p' DISPLAY)\" = ':$d2' ] && [ \"\$(proc_env '$p' REGOLITH_SESSION_DIR)\" = '$dir' ]" \
+        || echo "    prompter: pid '$p' comm '$(cat "/proc/$p/comm" 2>/dev/null)' DISPLAY '$(proc_env "$p" DISPLAY)' REGOLITH_SESSION_DIR '$(proc_env "$p" REGOLITH_SESSION_DIR)'"
+    check "$wm: prompt: the bridge holds the user bus's prompter name meanwhile" eval \
+        "[ \"\$(bus_owner_pid '$USERBUS' org.gnome.keyring.SystemPrompter)\" = '$bridge' ]"
+    answer_prompt ":$d2"
+    wait_for "the lookup" gone "$lookup"
+    check "$wm: prompt: answered there, the lookup gets the secret" eval \
+        "[ \"\$(cat '$T/$wm-prompt2')\" = 'first-$wm' ]" || sed 's/^/    /' "$T/$wm-prompt2"
+    check "$wm: prompt: the bridge gives the prompter name back" \
+        wait_for "the name to be free" eval "! bus_has '$USERBUS' org.gnome.keyring.SystemPrompter"
+
+    lock_keyring
+    DBUS_SESSION_BUS_ADDRESS=$USERBUS timeout 60 secret-tool lookup regolith-test "second-$wm" > "$T/$wm-prompt1" 2>&1 &
+    lookup=$!
+    check "$wm: prompt: a secret asked for in the first session prompts on its display" \
+        wait_for "the prompt on :$d1" prompt_on ":$d1"
+    check "$wm: prompt: not on the second session's display" eval "! prompt_on ':$d2'"
+    answer_prompt ":$d1"
+    wait_for "the lookup" gone "$lookup"
+    check "$wm: prompt: answered there, the lookup gets the secret" eval \
+        "[ \"\$(cat '$T/$wm-prompt1')\" = 'second-$wm' ]" || sed 's/^/    /' "$T/$wm-prompt1"
+    # The user bus's prompter exits 10 seconds after its last prompt; the
+    # user's side is compared after the logout
+    wait_for "the user bus's prompter to exit" eval "! bus_has '$USERBUS' org.gnome.keyring.SystemPrompter"
+}
+
 # ---------------------------------------------------------------------------
 # X11: two Xvfb + i3 sessions
 # ---------------------------------------------------------------------------
@@ -856,6 +920,7 @@ x11_round() {
     p=$(connected_from_session "$USERBUS" "$dir")
     check "x11: no process of the second session but the bridge is connected to the user bus${p:+ (connected: $p)}" test -z "$p"
     bridge_checks x11 "$dir" "$bus2"
+    prompt_checks x11 "$dir" "$bus2" "$d1" "$d2"
 
     i3-msg -s "$s2sock" exec "xmessage -name ms-x11-two second" > /dev/null
     i3-msg -s "$s1sock" exec "xmessage -name ms-x11-one-more first" > /dev/null
