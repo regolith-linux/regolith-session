@@ -599,7 +599,9 @@ user_side_state() {
     cat "$STATE/manager-units"
     echo "== user bus names"
     # The per-user services that the second session uses through the bridge
-    # start on the user bus, as when the first session uses them
+    # start on the user bus, as when the first session uses them, and so
+    # does what they start in turn (gvfs' GOA volume monitor, gvfs-goa,
+    # starts gnome-online-accounts)
     bus_names "$USERBUS" | grep -vE "$BRIDGED_RE"
     echo "== user bus activation environment"
     probe_env "$USERBUS"
@@ -661,7 +663,7 @@ wait_for "the stand-ins" bus_has "$USERBUS" org.gnome.SessionManager || exit 1
 # The per-user services on the user bus: dconf-service, the permission store
 # and gvfs as the bus starts them, gnome-keyring with an unlocked login
 # keyring, and the document portal's stand-in
-BRIDGED_RE='^(ca\.desrt\.dconf|org\.freedesktop\.secrets|org\.gnome\.keyring|org\.freedesktop\.impl\.portal\.(Secret|PermissionStore)|org\.freedesktop\.portal\.Documents|org\.gtk\.vfs\..*)$'
+BRIDGED_RE='^(ca\.desrt\.dconf|org\.freedesktop\.secrets|org\.gnome\.keyring|org\.freedesktop\.impl\.portal\.(Secret|PermissionStore)|org\.freedesktop\.portal\.Documents|org\.gtk\.vfs\..*|org\.gnome\.(OnlineAccounts|Identity))$'
 PER_USER='dconf-service|gnome-keyring-d|xdg-permission-|xdg-document-po|gvfsd|gvfsd-trash|gvfsd-metadata'
 DBUS_SESSION_BUS_ADDRESS=$USERBUS dconf write /org/regolith/test/first "'one'"
 printf 'test' | DBUS_SESSION_BUS_ADDRESS=$USERBUS gnome-keyring-daemon --foreground \
@@ -671,6 +673,13 @@ DBUS_SESSION_BUS_ADDRESS=$USERBUS python3 "$T/docs.py" > "$T/docs.log" 2>&1 < /d
 PIDS_STARTED+=($!)
 wait_for "gnome-keyring" bus_has "$USERBUS" org.freedesktop.secrets || exit 1
 wait_for "the document portal stand-in" bus_has "$USERBUS" org.freedesktop.portal.Documents || exit 1
+# The login starts the accessibility bus. Where the user bus can start it
+# (at-spi2-core, which GTK requires on Fedora), start it now: otherwise the
+# first session's own keyring prompt starts it during the checks
+if bus_call "$USERBUS" ListActivatableNames | grep -q '"org.a11y.Bus"'; then
+    DBUS_SESSION_BUS_ADDRESS=$USERBUS timeout 20 gdbus call --session --dest org.a11y.Bus \
+        --object-path /org/a11y/bus --method org.a11y.Bus.GetAddress > /dev/null 2>&1
+fi
 
 # Common checks once the second session has ended
 after_logout() { # after_logout <wm> <session dir> <mark> <state before> <launcher pid> <linger pid>
