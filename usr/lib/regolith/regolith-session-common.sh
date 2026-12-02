@@ -185,11 +185,18 @@ resolve_layer_xres_files() {
     mapfile -t LAYER_XRESOURCE_FILES < <(layer_settings_files Xresources)
 }
 
-# Print the files the display manager merges, in its order: the readable
-# ordinary files in /etc/X11/Xresources named with letters, digits, '_'
-# and '-' only
+# Print the files the display manager merges, in its order: on Debian and
+# Ubuntu, the readable ordinary files in the /etc/X11/Xresources directory
+# named with letters, digits, '_' and '-' only; on Fedora and others, where
+# /etc/X11/Xresources is a single file, that file
 system_xres_files() {
     local sysresources=/etc/X11/Xresources LC_ALL=C file name
+    if [ -f "$sysresources" ]; then
+        if [ -r "$sysresources" ]; then
+            printf '%s\n' "$sysresources"
+        fi
+        return 0
+    fi
     for file in "$sysresources"/*; do
         name=${file##*/}
         case $name in
