@@ -6,12 +6,12 @@ Depends: regolith-session-flashback,
          gnome-session-common,
          gnome-settings-daemon,
          desktop-file-utils
-Restrictions: allow-stderr
+Restrictions: allow-stderr, skippable
 
 Tests: session-unit-deps
 Depends: regolith-session-flashback,
          regolith-session-sway
-Restrictions: allow-stderr
+Restrictions: allow-stderr, skippable
 
 Tests: session-leader-monitor
 Depends: regolith-session-flashback,
@@ -217,7 +217,7 @@ Depends: regolith-session-common,
          trawld,
          trawldb,
          trawlcat
-Restrictions: needs-root, allow-stderr
+Restrictions: needs-root, allow-stderr, skippable
 
 Tests: look-set
 Depends: regolith-session-common
@@ -236,7 +236,7 @@ Depends: regolith-session-common,
          regolith-session-sway,
          apt,
          dpkg
-Restrictions: allow-stderr
+Restrictions: allow-stderr, skippable
 
 Tests: xres-non-ascii
 Depends: regolith-session-common,

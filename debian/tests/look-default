@@ -2,37 +2,82 @@
 # Without regolith.look.path the session uses the most recently installed
 # look. Updating or reinstalling look packages must not change which look
 # that is, in the X11 (xrdb/xrescat) and Wayland (trawl) load paths alike.
-# Builds throwaway look packages, installs and updates them with dpkg, and
-# checks the look each load path resolves.
+# Builds throwaway look packages, installs and updates them with the package
+# tools of the system that owns the session (dpkg or rpm), and checks the
+# look each load path resolves.
 set -eu
+
+. "$(dirname "$0")/lib/packages.sh"
+pkg_detect
 
 tmp=${AUTOPKGTEST_TMP:-$(mktemp -d)}
 export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/xdg"
-mkdir -p "$HOME/.config/regolith3" "$XDG_RUNTIME_DIR" "$tmp/debs"
+mkdir -p "$HOME/.config/regolith3" "$XDG_RUNTIME_DIR" "$tmp/pkgs"
 chmod 700 "$XDG_RUNTIME_DIR"
 fail=0
 pkgs="regolith-look-autopkgtest-early regolith-look-autopkgtest-late regolith-look-autopkgtest-zz"
 
-trap 'dpkg -P $pkgs >/dev/null 2>&1 || true
+trap 'pkg_purge $pkgs >/dev/null 2>&1 || true
       [ -z "${xvfb-}" ] || kill "$xvfb" 2>/dev/null || true' EXIT
 
 # mk <look> <version>: a look package with a root file naming the look. Like
 # regolith-look-default, it also ships a file next to the look directories.
 mk() {
     d="$tmp/pkg-$1-$2"
-    mkdir -p "$d/DEBIAN" "$d/usr/share/regolith-look/autopkgtest-$1"
-    cat > "$d/DEBIAN/control" <<EOF
+    mkdir -p "$d/usr/share/regolith-look/autopkgtest-$1"
+    printf 'regolith.look: autopkgtest-%s\n' "$1" \
+        > "$d/usr/share/regolith-look/autopkgtest-$1/root"
+    printf '# %s\n' "$2" > "$d/usr/share/regolith-look/autopkgtest-$1_loader.sh"
+    case $PKG_SYSTEM in
+        dpkg)
+            mkdir -p "$d/DEBIAN"
+            cat > "$d/DEBIAN/control" <<EOF
 Package: regolith-look-autopkgtest-$1
 Version: $2
 Architecture: all
 Maintainer: autopkgtest <root@localhost>
 Description: throwaway look for the regolith-session look-default test
 EOF
-    printf 'regolith.look: autopkgtest-%s\n' "$1" \
-        > "$d/usr/share/regolith-look/autopkgtest-$1/root"
-    printf '# %s\n' "$2" > "$d/usr/share/regolith-look/autopkgtest-$1_loader.sh"
-    dpkg-deb -b --root-owner-group "$d" "$tmp/debs/$1_$2.deb" >/dev/null
+            dpkg-deb -b --root-owner-group "$d" "$tmp/pkgs/$1_$2.deb" >/dev/null
+            ;;
+        rpm)
+            # The package owns the look directory, as with dpkg, so removing
+            # the package removes the directory.
+            mkdir -p "$d.rpmbuild/SPECS"
+            cat > "$d.rpmbuild/SPECS/look.spec" <<EOF
+Name: regolith-look-autopkgtest-$1
+Version: $2
+Release: 1
+Summary: throwaway look for the regolith-session look-default test
+License: GPL-3.0-or-later
+BuildArch: noarch
+AutoReqProv: no
+
+%description
+throwaway look for the regolith-session look-default test
+
+%install
+cp -a $d/. %{buildroot}/
+
+%files
+%dir /usr/share/regolith-look/autopkgtest-$1
+/usr/share/regolith-look/autopkgtest-$1/root
+/usr/share/regolith-look/autopkgtest-$1_loader.sh
+EOF
+            rpmbuild -bb --quiet \
+                --define "_topdir $d.rpmbuild" \
+                --define "_rpmdir $tmp/pkgs" \
+                --define "_build_name_fmt $1_$2.rpm" \
+                --define "_buildhost localhost" \
+                --define "source_date_epoch_from_changelog 0" \
+                "$d.rpmbuild/SPECS/look.spec" >/dev/null
+            ;;
+    esac
 }
+case $PKG_SYSTEM in
+    dpkg) ext=deb ;;
+    rpm) ext=rpm ;;
+esac
 for look in early late zz; do mk $look 1; mk $look 2; done
 
 Xvfb -displayfd 3 -screen 0 640x480x24 -nolisten tcp -noreset \
@@ -79,27 +124,28 @@ check() { # check <what> <expected look>
 }
 
 # 1. A brand-new look shows: "late" is installed after "zz", which sorts last.
-dpkg -i "$tmp/debs/zz_1.deb" >/dev/null
+pkg_install "$tmp/pkgs/zz_1.$ext" >/dev/null
 sleep 1
-dpkg -i "$tmp/debs/early_1.deb" >/dev/null
+pkg_install "$tmp/pkgs/early_1.$ext" >/dev/null
 sleep 1
-dpkg -i "$tmp/debs/late_1.deb" >/dev/null
+pkg_install "$tmp/pkgs/late_1.$ext" >/dev/null
 check "after installing a look" autopkgtest-late
 
-# 2. Updating every look in one dpkg run unpacks them in name order.
+# 2. Updating every look in one run of the package manager (dpkg unpacks them
+#    in name order).
 sleep 1
-dpkg -i "$tmp/debs/early_2.deb" "$tmp/debs/late_2.deb" "$tmp/debs/zz_2.deb" >/dev/null
+pkg_install "$tmp/pkgs/early_2.$ext" "$tmp/pkgs/late_2.$ext" "$tmp/pkgs/zz_2.$ext" >/dev/null
 check "after updating all looks" autopkgtest-late
 
 # 3. Reinstalling an older look.
 sleep 1
-dpkg -i "$tmp/debs/early_2.deb" >/dev/null
+pkg_install "$tmp/pkgs/early_2.$ext" >/dev/null
 check "after reinstalling an older look" autopkgtest-late
 
 # 4. A look that is removed and installed again counts as newly installed.
-dpkg -r regolith-look-autopkgtest-early >/dev/null
+pkg_remove regolith-look-autopkgtest-early >/dev/null
 sleep 1
-dpkg -i "$tmp/debs/early_2.deb" >/dev/null
+pkg_install "$tmp/pkgs/early_2.$ext" >/dev/null
 check "after removing and installing a look again" autopkgtest-early
 
 # 5. A look the user selected still wins.
@@ -113,7 +159,7 @@ mkdir -p "$tmp/bin"
 printf '#!/bin/sh\necho 0\n' > "$tmp/bin/stat"
 chmod +x "$tmp/bin/stat"
 sleep 1
-dpkg -i "$tmp/debs/zz_2.deb" >/dev/null
+pkg_install "$tmp/pkgs/zz_2.$ext" >/dev/null
 got=$(PATH="$tmp/bin:$PATH" XDG_SESSION_TYPE=x11 bash -c 'set -Eeu -o pipefail
           . /usr/lib/regolith/regolith-session-common.sh
           resolve_default_look_path
