@@ -120,8 +120,9 @@ Depends: regolith-session-flashback,
          xserver-xorg-video-dummy
 Restrictions: needs-root, isolation-container, allow-stderr, skippable
 
-Tests: ibus-wayland
-Depends: regolith-session-sway,
+Tests: ibus-gnome-unit
+Depends: regolith-session-flashback,
+         regolith-session-sway,
          ibus,
          systemd
 Restrictions: allow-stderr

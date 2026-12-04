@@ -1,9 +1,10 @@
 #!/bin/sh
 # gnome-session's IBus daemon for GNOME must not start in the Regolith
-# Wayland session, where nothing selects an IBus engine, and must still start
-# in the Regolith X11 session and in GNOME sessions. Evaluates the unit's
-# conditions, including Regolith's drop-in, as the user manager would for
-# each session.
+# sessions and must still start in GNOME sessions:
+# - Wayland: nothing selects an IBus engine there;
+# - X11: GNOME Flashback starts its own ibus-daemon, so a second one fails.
+# Evaluates the unit's conditions, including Regolith's drop-ins, as the
+# user manager would for each session.
 set -eu
 
 unit=org.freedesktop.IBus.session.GNOME.service
@@ -21,21 +22,21 @@ fi
 for desktop in regolith-wayland regolith-x11 ubuntu gnome; do
     out=$(XDG_SESSION_DESKTOP=$desktop \
           systemd-analyze condition --user --unit="$unit" 2>&1) || true
-    if printf '%s\n' "$out" | grep -q 'XDG_SESSION_DESKTOP=regolith-wayland failed'; then
+    if printf '%s\n' "$out" | grep -q 'XDG_SESSION_DESKTOP=regolith-[a-z0-9]* failed'; then
         stopped=yes
     else
         stopped=no
     fi
     case $desktop:$stopped in
-        regolith-wayland:yes) echo "ok: $unit does not start in $desktop" ;;
-        regolith-wayland:no)
+        regolith-*:yes) echo "ok: $unit does not start in $desktop" ;;
+        regolith-*:no)
             printf '%s\n' "$out"
             echo "FAIL: $unit would start in $desktop"
             fail=1 ;;
-        *:no) echo "ok: Regolith's drop-in leaves $unit to run in $desktop" ;;
+        *:no) echo "ok: Regolith's drop-ins leave $unit to run in $desktop" ;;
         *:yes)
             printf '%s\n' "$out"
-            echo "FAIL: Regolith's drop-in stops $unit in $desktop"
+            echo "FAIL: Regolith's drop-ins stop $unit in $desktop"
             fail=1 ;;
     esac
 done
