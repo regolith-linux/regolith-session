@@ -16,6 +16,16 @@ DEFAULT_USER_SWAY_CONFIG_FILE="$HOME/.config/regolith3/sway/config"
 
 # File Locations - Baseline
 BASELINE_XRESOURCE_FILE="$HOME/.Xresources"
+# Merged before ~/.Xresources, as the X logins of openSUSE and others do
+BASELINE_XDEFAULTS_FILE="$HOME/.Xdefaults"
+
+# File Locations - System X resources, merged when no display manager has
+# loaded them. /etc/X11/Xresources is a directory of snippets on Debian and
+# Ubuntu and a single file on Fedora and openSUSE; openSUSE ships a vendor
+# copy for when the administrator has none; Arch's xinitrc merges a dotfile.
+SYSTEM_XRESOURCES="/etc/X11/Xresources"
+VENDOR_SYSTEM_XRESOURCES="/usr/etc/X11/Xresources"
+XINIT_SYSTEM_XRESOURCES="/etc/X11/xinit/.Xresources"
 
 # Regolith Look directories
 DEFAULT_LOOK_ROOT="/usr/share/regolith-look"
@@ -87,18 +97,65 @@ resolve_default_config_file() {
     fi
 }
 
-# Load default Xresources
-load_standard_xres() {
-    if [ -e "$BASELINE_XRESOURCE_FILE" ]; then
-        xrdb -cpp "$XRES_CPP" -merge "$BASELINE_XRESOURCE_FILE"
-    fi
+# The paths a command has already named on stderr as unusable, one per line
+XRES_NAMED_PATHS=""
+
+# Write a message about a resource file to stderr, unless one about that path
+# has already been written: a login or a refresh names each source it passes
+# over once, though it may look at it more than once.
+xres_name_once() { # xres_name_once <path> <message>
+    case $'\n'"$XRES_NAMED_PATHS" in
+        *$'\n'"$1"$'\n'*) return 0 ;;
+    esac
+    XRES_NAMED_PATHS+="$1"$'\n'
+    echo "$2" >&2
 }
 
-# Load default Xresources
-load_standard_trawlres() {
-    if [ -f "$BASELINE_XRESOURCE_FILE" ]; then
-        trawldb --cpp "$XRES_CPP" --merge "$BASELINE_XRESOURCE_FILE"
+# Succeed if an X resource file can be read. One that is there but cannot be
+# used as a file (no permission, a link to nowhere, a directory, a FIFO or a
+# device) is named on stderr and passed over, so that it does not stop the
+# login.
+xres_file_readable() { # xres_file_readable <file>
+    if [ -f "$1" ] && [ -r "$1" ]; then
+        return 0
     fi
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        xres_name_once "$1" "Skipping X resources from $1: not a readable file"
+    fi
+    return 1
+}
+
+# Merge an X resource file into the store of a session, the X server's
+# resource database (xrdb) or trawl's (trawldb), if it can be read. A file
+# the tool or the preprocessor fails on does not stop the login either.
+merge_res_file() { # merge_res_file <xrdb|trawldb> <file> <options>...
+    local tool=$1 file=$2 merge=-merge
+    shift 2
+    [ "$tool" != trawldb ] || merge=--merge
+    xres_file_readable "$file" || return 0
+    "$tool" "$@" "$merge" "$file" || echo "Could not merge X resources from $file" >&2
+}
+
+merge_xres_file() { # merge_xres_file <file> <xrdb options>...
+    merge_res_file xrdb "$@"
+}
+
+merge_trawlres_file() { # merge_trawlres_file <file> <trawldb options>...
+    merge_res_file trawldb "$@"
+}
+
+# Load default Xresources: ~/.Xdefaults, then ~/.Xresources, which wins.
+# #include <file> in them means a file in the home directory, as in the X
+# logins of openSUSE and others.
+load_standard_xres() {
+    merge_xres_file "$BASELINE_XDEFAULTS_FILE" -cpp "$XRES_CPP" -I"$HOME"
+    merge_xres_file "$BASELINE_XRESOURCE_FILE" -cpp "$XRES_CPP" -I"$HOME"
+}
+
+# Load default Xresources into trawl, as load_standard_xres does into X
+load_standard_trawlres() {
+    merge_trawlres_file "$BASELINE_XDEFAULTS_FILE" --cpp "$XRES_CPP" -I "$HOME"
+    merge_trawlres_file "$BASELINE_XRESOURCE_FILE" --cpp "$XRES_CPP" -I "$HOME"
 }
 
 # Change the quotes in workspace names from double to to single.
@@ -134,13 +191,21 @@ resolve_default_look_path() {
 # 2. Load Regolith Look Xresource as defined in override or use default
 # 3. Re-merge Regolith Xresource override file if exists
 load_regolith_xres() {
-    if [ -e "$USER_XRESOURCE_OVERRIDE_FILE" ]; then
-        xrdb -cpp "$XRES_CPP" -I"$USER_XRESOURCE_SEARCH_PATH" -merge "$USER_XRESOURCE_OVERRIDE_FILE"
+    # Checked once, so that an unreadable override file is named once
+    local override="$USER_XRESOURCE_OVERRIDE_FILE"
+    xres_file_readable "$override" || override=""
+
+    if [ -n "$override" ]; then
+        xrdb -cpp "$XRES_CPP" -I"$USER_XRESOURCE_SEARCH_PATH" -merge "$override" \
+            || echo "Could not merge X resources from $override" >&2
     fi
 
     resolve_default_look_path
 
-    LOOK_STYLE_ROOT_PATH=$(xrescat regolith.look.path "$DEFAULT_XRESOURCE_LOOK_PATH")
+    # xrescat fails while the X server holds no resources at all, as at a
+    # login without a display manager and without any resource file
+    LOOK_STYLE_ROOT_PATH=$(xrescat regolith.look.path "$DEFAULT_XRESOURCE_LOOK_PATH" 2>/dev/null) \
+        || LOOK_STYLE_ROOT_PATH="$DEFAULT_XRESOURCE_LOOK_PATH"
 
     if [ -d "$LOOK_STYLE_ROOT_PATH" ]; then
         LOOK_STYLE_ROOT_FILE="$LOOK_STYLE_ROOT_PATH/root"
@@ -152,25 +217,32 @@ load_regolith_xres() {
         xrdb -cpp "$XRES_CPP" -I"$USER_XRESOURCE_SEARCH_PATH" -merge "$LOOK_STYLE_ROOT_FILE"
     fi #TODO: emit some dialog notifying user of invalid configuration on else
 
-    if [ -e "$USER_XRESOURCE_OVERRIDE_FILE" ]; then
-        xrdb -cpp "$XRES_CPP" -I"$USER_XRESOURCE_SEARCH_PATH" -merge "$USER_XRESOURCE_OVERRIDE_FILE"
+    if [ -n "$override" ]; then
+        xrdb -cpp "$XRES_CPP" -I"$USER_XRESOURCE_SEARCH_PATH" -merge "$override" \
+            || echo "Could not merge X resources from $override" >&2
     fi
 }
 
 # In the X11 session gsd-xsettings owns Xft.dpi: it publishes 96 dpi times
 # org.gnome.desktop.interface text-scaling-factor, times the UI scale of GNOME
 # Flashback, over XSETTINGS, where GTK reads it, and writes the same value into
-# the X resources over the user's own. To keep an Xft.dpi set in ~/.Xresources
-# or the Regolith Xresources working, set the text scaling factor that makes
-# gsd-xsettings publish that value. The factor is recorded so that removing
-# Xft.dpi later resets it, unless it was changed elsewhere in the meantime.
+# the X resources over the user's own. To keep an Xft.dpi set in ~/.Xdefaults,
+# ~/.Xresources or the Regolith Xresources working, set the text scaling factor
+# that makes gsd-xsettings publish that value. The system resources don't
+# count: they are the machine's defaults, not a choice of the user's. The
+# factor is recorded so that removing Xft.dpi later resets it, unless it was
+# changed elsewhere in the meantime.
 apply_user_xft_dpi() {
     command -v gsettings >/dev/null 2>&1 || return 0
-    local file value dpi="" current scale=1 factor
-    # Later files win, as in the login path
-    for file in "$BASELINE_XRESOURCE_FILE" "$USER_XRESOURCE_OVERRIDE_FILE"; do
-        [ -e "$file" ] || continue
-        value=$(xrdb -n -I"$USER_XRESOURCE_SEARCH_PATH" -load "$file" 2>/dev/null \
+    local file value dpi="" current scale=1 factor home_include
+    # Later files win, as in the login path. The login has already named the
+    # files it could not read.
+    for file in "$BASELINE_XDEFAULTS_FILE" "$BASELINE_XRESOURCE_FILE" "$USER_XRESOURCE_OVERRIDE_FILE"; do
+        [ -f "$file" ] && [ -r "$file" ] || continue
+        # The login looks up #include <file> of these two in the home directory
+        home_include=()
+        [ "$file" = "$USER_XRESOURCE_OVERRIDE_FILE" ] || home_include=(-I"$HOME")
+        value=$(xrdb -n "${home_include[@]}" -I"$USER_XRESOURCE_SEARCH_PATH" -load "$file" 2>/dev/null \
                 | sed -n 's/^Xft\.dpi:[[:space:]]*//p' | tail -n 1) || true
         [ -z "$value" ] || dpi=$value
     done
@@ -217,13 +289,21 @@ same_number() { # same_number <a> <b>
 # Loads the Xresource files into trawl. 
 # NOTE: Will load sway specific reource files
 load_regolith_trawlres() {
-    if [ -f "$USER_XRESOURCE_OVERRIDE_FILE" ]; then
-        trawldb --cpp "$XRES_CPP" -I "$USER_XRESOURCE_SEARCH_PATH" --merge "$USER_XRESOURCE_OVERRIDE_FILE"
+    # An override file that cannot be read is named once and passed over
+    local override="$USER_XRESOURCE_OVERRIDE_FILE"
+    xres_file_readable "$override" || override=""
+
+    if [ -n "$override" ]; then
+        trawldb --cpp "$XRES_CPP" -I "$USER_XRESOURCE_SEARCH_PATH" --merge "$override" \
+            || echo "Could not merge X resources from $override" >&2
     fi
 
     resolve_default_look_path
 
-    LOOK_STYLE_ROOT_PATH=$(trawlcat regolith.look.path "$DEFAULT_XRESOURCE_LOOK_PATH")
+    # As with xrescat, a store with nothing in it must not stop the login
+    LOOK_STYLE_ROOT_PATH=$(trawlcat regolith.look.path "$DEFAULT_XRESOURCE_LOOK_PATH" 2>/dev/null) \
+        || LOOK_STYLE_ROOT_PATH="$DEFAULT_XRESOURCE_LOOK_PATH"
+    [ -n "$LOOK_STYLE_ROOT_PATH" ] || LOOK_STYLE_ROOT_PATH="$DEFAULT_XRESOURCE_LOOK_PATH"
 
     if [ -d "$LOOK_STYLE_ROOT_PATH" ]; then
         LOOK_STYLE_ROOT_FILE="$LOOK_STYLE_ROOT_PATH/root"
@@ -235,32 +315,86 @@ load_regolith_trawlres() {
         trawldb --cpp "$XRES_CPP" -I "$USER_XRESOURCE_SEARCH_PATH" --merge "$LOOK_STYLE_ROOT_FILE" 
     fi #TODO: emit some dialog notifying user of invalid configuration on else
     
-    if [ -f "$USER_XRESOURCE_OVERRIDE_FILE" ]; then
-        trawldb --cpp "$XRES_CPP" -I "$USER_XRESOURCE_SEARCH_PATH" --merge "$USER_XRESOURCE_OVERRIDE_FILE"
+    if [ -n "$override" ]; then
+        trawldb --cpp "$XRES_CPP" -I "$USER_XRESOURCE_SEARCH_PATH" --merge "$override" \
+            || echo "Could not merge X resources from $override" >&2
     fi
 }
 
-# Merge the system resources, as the display manager's Xsession does
-# source ~ https://git.launchpad.net/ubuntu/+source/gdm3/tree/debian/patches/ubuntu/xresources_is_a_dir.patch?h=applied/ubuntu/noble
+# Merge the system resources, as the X login of each distribution does where
+# no display manager has loaded them:
+# - Debian and Ubuntu: the snippets in the /etc/X11/Xresources directory
+# - Fedora and openSUSE: the /etc/X11/Xresources file, without preprocessing
+# - openSUSE: the vendor copy in /usr/etc, only if /etc has no entry at all
+# - Arch: /etc/X11/xinit/.Xresources from its xinitrc, preprocessed, last
 load_system_xres() {
-    local sysresources=/etc/X11/Xresources i
-    for i in `ls "$sysresources" 2>/dev/null` ; do
-        if [ -r "$sysresources/$i"  -a -f "$sysresources/$i" ] && expr "$i" : '^[[:alnum:]_-]\+$' > /dev/null; then
-            xrdb -nocpp -merge "$sysresources/$i"
-        fi
-    done
+    load_system_res xrdb
 }
 
-# Load the X resources as the login does: ~/.Xresources first, then the
-# Regolith Xresources and the look, which win over it
+# Merge the same system resources into trawl, for the Wayland session
+load_system_trawlres() {
+    load_system_res trawldb
+}
+
+load_system_res() { # load_system_res <xrdb|trawldb>
+    local tool=$1 nocpp=-nocpp cpp=-cpp
+    if [ "$tool" = trawldb ]; then
+        nocpp=--nocpp
+        cpp=--cpp
+    fi
+    if [ -d "$SYSTEM_XRESOURCES" ]; then
+        load_system_res_dir "$tool" "$nocpp" "$SYSTEM_XRESOURCES"
+    elif [ -e "$SYSTEM_XRESOURCES" ] || [ -L "$SYSTEM_XRESOURCES" ]; then
+        merge_res_file "$tool" "$SYSTEM_XRESOURCES" "$nocpp"
+    else
+        merge_res_file "$tool" "$VENDOR_SYSTEM_XRESOURCES" "$nocpp"
+    fi
+    merge_res_file "$tool" "$XINIT_SYSTEM_XRESOURCES" "$cpp" "$XRES_CPP"
+}
+
+# List the entries of an Xresources directory whose names Debian's Xsession
+# takes: letters, digits, _ and - only (no dotfiles, no *.dpkg-old), as expr
+# matches them in the session's locale, so that letters such as é count in a
+# UTF-8 locale. They are listed in the byte order of their names.
+# source ~ https://git.launchpad.net/ubuntu/+source/gdm3/tree/debian/patches/ubuntu/xresources_is_a_dir.patch?h=applied/ubuntu/noble
+system_xres_snippets() { # system_xres_snippets <directory>
+    local i
+    while IFS= read -r i; do
+        if expr "$i" : '^[[:alnum:]_-]\+$' > /dev/null; then
+            printf '%s\n' "$i"
+        fi
+    done < <(LC_ALL=C ls --quoting-style=literal -- "$1" 2>/dev/null)
+}
+
+# Merge the snippets of an Xresources directory as Debian's Xsession does:
+# those system_xres_snippets lists that are readable regular files,
+# unpreprocessed. A directory that cannot be read is named on stderr.
+load_system_res_dir() { # load_system_res_dir <xrdb|trawldb> <nocpp option> <directory>
+    local tool=$1 nocpp=$2 sysresources=$3 merge=-merge i
+    [ "$tool" != trawldb ] || merge=--merge
+    if [ ! -r "$sysresources" ] || [ ! -x "$sysresources" ]; then
+        xres_name_once "$sysresources" "Skipping X resources from $sysresources: not a readable directory"
+        return 0
+    fi
+    while IFS= read -r i; do
+        if [ -r "$sysresources/$i" ] && [ -f "$sysresources/$i" ]; then
+            "$tool" "$nocpp" "$merge" "$sysresources/$i" \
+                || echo "Could not merge X resources from $sysresources/$i" >&2
+        fi
+    done < <(system_xres_snippets "$sysresources")
+}
+
+# Load the X resources as the login does: ~/.Xdefaults and ~/.Xresources
+# first, then the Regolith Xresources and the look, which win over them
 load_i3_resources() {
-    load_standard_xres # ~/.Xresources
+    load_standard_xres # ~/.Xdefaults and ~/.Xresources
     load_regolith_xres # ~/.config/regolith3/Xresources and the look
     xres_i3_cleanup    # Single-quote workspace names for i3
     apply_user_xft_dpi # Xft.dpi from the files above, through gsd-xsettings
 }
 
-# Load the trawl resources as the login does
+# Load the trawl resources as the login does: ~/.Xdefaults and ~/.Xresources
+# first, then the Regolith Xresources and the look, which win over them
 load_sway_resources() {
     load_standard_trawlres
     load_regolith_trawlres
@@ -270,9 +404,9 @@ load_sway_resources() {
 }
 
 # Start the X resource database again from what it holds before the login
-# loads the files: clear it and merge the system resources as the display
-# manager does. Loading the files into it then rebuilds it as a login does;
-# merging into the old database instead would keep resources that the
+# loads the files: clear it and merge the system resources as a login without
+# a display manager does. Loading the files into it then rebuilds it as a login
+# does; merging into the old database instead would keep resources that the
 # previous look set and the new one doesn't, or that the user removed from
 # their files. Resources merged by hand or by programs, outside any file, go
 # too, except gsd-xsettings' Xft.* and Xcursor.*: it writes them only when its
@@ -294,8 +428,11 @@ reload_i3_resources() {
 }
 
 # Rebuild trawl's resources from scratch. trawld runs as long as the user's
-# systemd instance, so it can also hold an earlier session's resources.
+# systemd instance, so it can also hold an earlier session's resources. As in
+# the X11 session, the system resources come first: trawl's store starts empty,
+# as the X server's does at a login without a display manager.
 reload_sway_resources() {
     trawldb --remove
+    load_system_trawlres
     load_sway_resources
 }
