@@ -20,6 +20,7 @@ It is based on https://github.com/deuill/i3-gnome-flashback.
 Summary:        Regolith customized gnome-flashback session
 Requires:       i3
 Requires:       dbus
+Requires:       glib2
 Requires:       gnome-flashback
 Requires:       gnome-session
 Requires:       mutter-common
@@ -62,6 +63,7 @@ It is based on https://github.com/deuill/i3-gnome-flashback.
 %package -n regolith-session-sway
 Summary:        Regolith customized SwayWM session
 Requires:       dbus
+Requires:       glib2
 Requires:       gnome-session
 Requires:       gnome-settings-daemon
 Requires:       regolith-displayd
@@ -90,8 +92,8 @@ necessary to start a Regolith sway session.
 
 %package -n regolith-session-common
 Summary:        Common files for regolith X11 session
-Requires:       regolith-resource-loader
 Requires:       cpp
+Requires:       regolith-resource-loader
 Conflicts:      regolith-session-flashback <= 0.6.4
 Conflicts:      regolith-session-flashback < 1.2.0~
 Conflicts:      regolith-session-sway < 1.2.0~
