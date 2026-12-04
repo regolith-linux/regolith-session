@@ -12,6 +12,7 @@ Architecture: any
 Depends: ${misc:Depends},
     i3-wm,
     dbus,
+    libglib2.0-bin,
     gnome-flashback,
     gnome-session-bin,
     gnome-session-common,
@@ -60,6 +61,7 @@ Package: regolith-session-sway
 Architecture: any
 Depends: ${misc:Depends},
     dbus,
+    libglib2.0-bin,
     gnome-session-bin,
     gnome-session-common,
     gnome-settings-daemon,
