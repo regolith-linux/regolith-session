@@ -37,6 +37,38 @@ USER_POST_LOGOUT_SCRIPT_FILE="$HOME/.config/regolith3/logout"
 # File location - text scaling factor set from the user's Xft.dpi
 XFT_DPI_STATE_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/regolith/xft-dpi-text-scaling-factor"
 
+# File location - the look applied last, by the X11 or the Wayland login or by
+# 'regolith-look', and the desktop settings as that application left them
+LOOK_STATE_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/regolith/applied-look"
+
+# The desktop settings the loader of the Regolith looks writes, each when the
+# look sets the resource for it ("<schema> <key>"). The record
+# keeps their values, so a later application can tell the settings the user
+# changed since from the ones the look wrote.
+LOOK_SETTINGS=(
+    "org.gnome.desktop.interface gtk-theme"
+    "org.gnome.desktop.interface icon-theme"
+    "org.gnome.desktop.interface font-name"
+    "org.gnome.desktop.interface document-font-name"
+    "org.gnome.desktop.interface monospace-font-name"
+    "org.gnome.desktop.interface color-scheme"
+    "org.gnome.desktop.background picture-uri"
+    "org.gnome.desktop.background picture-uri-dark"
+    "org.gnome.desktop.background picture-options"
+    "org.gnome.desktop.background primary-color"
+    "org.gnome.desktop.background secondary-color"
+    "org.gnome.desktop.background color-shading-type"
+    "org.gnome.desktop.screensaver picture-uri"
+    "org.gnome.desktop.screensaver picture-options"
+    "org.gnome.desktop.screensaver primary-color"
+    "org.gnome.desktop.screensaver secondary-color"
+    "org.gnome.desktop.screensaver color-shading-type"
+)
+
+# The directory of the look in use, set when its resources are loaded; empty
+# when there is no look to load
+ACTIVE_LOOK_PATH=""
+
 DEFAULT_SESSION_TYPE="i3"
 
 # Preprocessor for Xresources files; keeps non-ASCII values as they are
@@ -187,6 +219,12 @@ resolve_default_look_path() {
     fi
 }
 
+# Set ACTIVE_LOOK_PATH to the directory of the look whose root file
+# LOOK_STYLE_ROOT_FILE is, written the same way whichever way it was found
+set_active_look_path() {
+    ACTIVE_LOOK_PATH=$(realpath -m -s -- "${LOOK_STYLE_ROOT_FILE%/root}")
+}
+
 # 1. Load the Regolith Xresource override file if exists
 # 2. Load Regolith Look Xresource as defined in override or use default
 # 3. Re-merge Regolith Xresource override file if exists
@@ -213,8 +251,10 @@ load_regolith_xres() {
         LOOK_STYLE_ROOT_FILE="$DEFAULT_XRESOURCE_LOOK_PATH/root"
     fi
 
+    ACTIVE_LOOK_PATH=""
     if [ -e "$LOOK_STYLE_ROOT_FILE" ]; then
         xrdb -cpp "$XRES_CPP" -I"$USER_XRESOURCE_SEARCH_PATH" -merge "$LOOK_STYLE_ROOT_FILE"
+        set_active_look_path
     fi #TODO: emit some dialog notifying user of invalid configuration on else
 
     if [ -n "$override" ]; then
@@ -311,8 +351,10 @@ load_regolith_trawlres() {
         LOOK_STYLE_ROOT_FILE="$DEFAULT_XRESOURCE_LOOK_PATH/root"
     fi
 
+    ACTIVE_LOOK_PATH=""
     if [ -f "$LOOK_STYLE_ROOT_FILE" ]; then
         trawldb --cpp "$XRES_CPP" -I "$USER_XRESOURCE_SEARCH_PATH" --merge "$LOOK_STYLE_ROOT_FILE" 
+        set_active_look_path
     fi #TODO: emit some dialog notifying user of invalid configuration on else
     
     if [ -n "$override" ]; then
@@ -435,4 +477,139 @@ reload_sway_resources() {
     trawldb --remove
     load_system_trawlres
     load_sway_resources
+}
+
+# Read the record of the look applied last into APPLIED_LOOK_PATH and
+# APPLIED_LOOK_SETTINGS (values by "<schema> <key>"). Sets HAS_LOOK_RECORD to
+# "true" if there is a record, "false" if there is none.
+read_look_record() {
+    local line schema key value
+    HAS_LOOK_RECORD=false
+    APPLIED_LOOK_PATH=""
+    declare -gA APPLIED_LOOK_SETTINGS=()
+    [ -f "$LOOK_STATE_FILE" ] || return 0
+    while IFS= read -r line; do
+        case $line in
+            "look "*)
+                HAS_LOOK_RECORD=true
+                APPLIED_LOOK_PATH=${line#look } ;;
+            "setting "*)
+                read -r schema key value <<< "${line#setting }"
+                if [ -n "$value" ]; then
+                    APPLIED_LOOK_SETTINGS["$schema $key"]=$value
+                fi ;;
+        esac
+    done < "$LOOK_STATE_FILE"
+}
+
+# Print the current value of every tracked desktop setting that the installed
+# schemas have, one "<schema> <key> <value>" line each, the value as gsettings
+# prints it
+print_look_settings() {
+    local setting schema key value
+    for setting in "${LOOK_SETTINGS[@]}"; do
+        read -r schema key <<< "$setting"
+        value=$(gsettings get "$schema" "$key" 2>/dev/null) || continue
+        printf '%s %s %s\n' "$schema" "$key" "$value"
+    done
+}
+
+# Record the active look as the one applied last, with the desktop settings
+# as they are now. The file is replaced in one step, so a login that ends
+# halfway leaves the previous record.
+write_look_record() {
+    local tmp
+    mkdir -p "${LOOK_STATE_FILE%/*}" && tmp=$(mktemp "$LOOK_STATE_FILE.XXXXXX") || return 1
+    if {
+        printf 'look %s\n' "$ACTIVE_LOOK_PATH"
+        print_look_settings | sed 's/^/setting /'
+    } > "$tmp" && mv -f "$tmp" "$LOOK_STATE_FILE"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+# Apply the active look: run its loader, the script named by the
+# regolith.look.loader resource, and record the look as applied. A look
+# without a loader counts as applied without writing a setting.
+# With "keep-user", a tracked setting whose value is no longer the recorded
+# one was changed by the user since the last application, and gets that
+# value back after the loader ran; the others take what the look writes.
+# Sets LOOK_LOADER_RAN to "true" if the loader ran, "false" if not.
+apply_look() {
+    local keep_user=${1-} loader setting schema key value
+    local -A before=()
+    LOOK_LOADER_RAN=false
+    if [ -z "$ACTIVE_LOOK_PATH" ]; then
+        echo "No look is installed, no look to apply"
+        return 0
+    fi
+    # The resource getter fails when there are no resources to read at all or
+    # trawl is not there; nothing is applied then, and the next login tries
+    # again
+    if ! loader=$($RESOURCE_GETTER regolith.look.loader "" 2>/dev/null); then
+        echo "Could not read regolith.look.loader, the look is not applied"
+        return 0
+    fi
+
+    if [ -n "$loader" ]; then
+        if [ "$keep_user" == "keep-user" ]; then
+            read_look_record
+            while read -r schema key value; do
+                before["$schema $key"]=$value
+            done < <(print_look_settings)
+        fi
+
+        # Load the look-specific script that has a function called load_look()
+        # shellcheck disable=SC1090
+        source "$loader"
+        # Call look function to update UI
+        load_look
+        LOOK_LOADER_RAN=true
+
+        for setting in "${!before[@]}"; do
+            [ -n "${APPLIED_LOOK_SETTINGS[$setting]+set}" ] || continue
+            [ "${before[$setting]}" != "${APPLIED_LOOK_SETTINGS[$setting]}" ] || continue
+            read -r schema key <<< "$setting"
+            value=$(gsettings get "$schema" "$key" 2>/dev/null) || continue
+            if [ "$value" != "${before[$setting]}" ]; then
+                gsettings set "$schema" "$key" "${before[$setting]}" \
+                    || echo "Could not keep the user's $schema $key" >&2
+            fi
+        done
+    else
+        echo "No look loader script specified, no UI changes"
+    fi
+
+    write_look_record || echo "Could not record the look applied in $LOOK_STATE_FILE" >&2
+}
+
+# Called by the login once the resources are loaded: bring the desktop
+# settings to the active look if it is not the look applied last, so they
+# follow the look when looks are installed or removed, or another is chosen.
+# The first login of an account applies the look as a whole. An account
+# that logged in before this record existed has the flags directory but no
+# record: what it has now is taken as applied, so nothing the user set is
+# overwritten at this login.
+# Usage: apply_look_at_login <flag directory>
+apply_look_at_login() {
+    local flag_dir=$1
+    # Without a look there is nothing to apply or record
+    [ -n "$ACTIVE_LOOK_PATH" ] || return 0
+    read_look_record
+    if [ "$HAS_LOOK_RECORD" == "true" ]; then
+        if [ "$APPLIED_LOOK_PATH" == "$ACTIVE_LOOK_PATH" ]; then
+            return 0
+        fi
+        apply_look keep-user
+    elif [ -e "$flag_dir" ]; then
+        write_look_record || echo "Could not record the look in use in $LOOK_STATE_FILE" >&2
+        return 0
+    else
+        apply_look
+    fi
+    if [ "$LOOK_LOADER_RAN" == "true" ]; then
+        mkdir -p "$flag_dir"
+    fi
 }
