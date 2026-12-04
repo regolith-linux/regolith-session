@@ -120,8 +120,9 @@ Depends: regolith-session-flashback,
          xserver-xorg-video-dummy
 Restrictions: needs-root, isolation-container, allow-stderr, skippable
 
-Tests: ibus-wayland
-Depends: regolith-session-sway,
+Tests: ibus-gnome-unit
+Depends: regolith-session-flashback,
+         regolith-session-sway,
          ibus,
          systemd
 Restrictions: allow-stderr
@@ -199,6 +200,21 @@ Depends: regolith-session-flashback,
          xvfb,
          x11-xserver-utils
 Restrictions: allow-stderr
+
+Tests: look-change-login
+Depends: regolith-session-flashback,
+         regolith-session-sway,
+         xrescat,
+         trawld,
+         trawldb,
+         trawlcat,
+         gsettings-desktop-schemas,
+         dconf-gsettings-backend,
+         libglib2.0-bin,
+         dbus,
+         xvfb,
+         x11-xserver-utils
+Restrictions: needs-root, allow-stderr
 
 Tests: java-wm-nonreparenting
 Depends: regolith-session-flashback,

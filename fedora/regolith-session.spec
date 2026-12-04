@@ -128,6 +128,7 @@ files for GNOME Flashback releases that still start them from autostart.
 /usr/lib/systemd/user/gnome-initial-setup-first-login.service.d/regolith-x11.conf
 /usr/lib/systemd/user/gnome-initial-setup-upgrade-login.service.d/regolith-x11.conf
 /usr/lib/systemd/user/gnome-session-x11@regolith-x11.target
+/usr/lib/systemd/user/org.freedesktop.IBus.session.GNOME.service.d/regolith-x11.conf
 /usr/lib/systemd/user/regolith-x11-failed.service
 /usr/lib/systemd/user/regolith-x11.service
 /usr/lib/systemd/user/regolith-x11.target
@@ -140,11 +141,11 @@ files for GNOME Flashback releases that still start them from autostart.
 %files -n regolith-session-sway
 %config(noreplace) /etc/xdg/xdg-regolith-wayland
 /usr/lib/systemd/user/gnome-session@regolith-wayland.target.d
-/usr/lib/systemd/user/org.freedesktop.IBus.session.GNOME.service.d
 /usr/bin/regolith-session-wayland
 /usr/bin/regolith-session-wayland-launch
 /usr/lib/systemd/user/gnome-initial-setup-first-login.service.d/regolith-wayland.conf
 /usr/lib/systemd/user/gnome-initial-setup-upgrade-login.service.d/regolith-wayland.conf
+/usr/lib/systemd/user/org.freedesktop.IBus.session.GNOME.service.d/regolith-wayland.conf
 /usr/lib/systemd/user/regolith-wayland.service
 /usr/lib/systemd/user/regolith-wayland.target
 /usr/share/applications/regolith-wayland.desktop
@@ -163,5 +164,5 @@ files for GNOME Flashback releases that still start them from autostart.
 %config(noreplace) /etc/xdg/autostart/gnome-flashback-polkit.desktop
 
 %changelog
-* Thu Dec 03 2026 Joseph Moon <joemoonmeta@meta.com> - 1.3.1-1
+* Fri Dec 04 2026 Joseph Moon <joemoonmeta@meta.com> - 1.3.1-1
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)

@@ -31,20 +31,11 @@ reload_sway_resources # ~/.Xresources, ~/.config/regolith3/Xresources and the lo
 export _JAVA_AWT_WM_NONREPARENTING="${_JAVA_AWT_WM_NONREPARENTING:-1}"
 
 UPDATE_FLAG_DIR="$HOME/.config/regolith3/flags"
-if [ ! -e "$UPDATE_FLAG_DIR" ]; then
-    # flag file has not been created, meaning this is first session load
-    # in this case, we need to configure some desktop settings from the look
-    LOADER_PATH="$($RESOURCE_GETTER regolith.look.loader)"
-    if [ -n  "$LOADER_PATH" ]; then
-        # Load the look-specific script that has a function called load_look()
-        source "$LOADER_PATH"
-        # Call look function to update UI
-        load_look
-        # Apply the look only once: later logins keep the user's settings,
-        # 'regolith-look refresh' or 'regolith-look set' apply it again
-        mkdir -p "$UPDATE_FLAG_DIR"
-    fi
-fi
+# Configure the desktop settings from the look at the first session load, and
+# again once whenever the look in use is not the one applied last. Logins in
+# between keep the user's settings; 'regolith-look refresh' or
+# 'regolith-look set' apply the look again.
+apply_look_at_login "$UPDATE_FLAG_DIR"
 
 # Set XDG_CURRENT_DESKTOP
 export XDG_CURRENT_DESKTOP="Regolith-Wayland:GNOME:sway"
