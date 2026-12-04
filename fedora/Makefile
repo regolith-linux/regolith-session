@@ -57,6 +57,8 @@ install-regolith-session-flashback:
 	$(CP) usr/lib/systemd/user/gnome-initial-setup-first-login.service.d/regolith-x11.conf "$(DESTDIR)/usr/lib/systemd/user/gnome-initial-setup-first-login.service.d/"
 	$(INSTALL) -d "$(DESTDIR)/usr/lib/systemd/user/gnome-initial-setup-upgrade-login.service.d"
 	$(CP) usr/lib/systemd/user/gnome-initial-setup-upgrade-login.service.d/regolith-x11.conf "$(DESTDIR)/usr/lib/systemd/user/gnome-initial-setup-upgrade-login.service.d/"
+	$(INSTALL) -d "$(DESTDIR)/usr/lib/systemd/user/org.freedesktop.IBus.session.GNOME.service.d"
+	$(CP) usr/lib/systemd/user/org.freedesktop.IBus.session.GNOME.service.d/regolith-x11.conf "$(DESTDIR)/usr/lib/systemd/user/org.freedesktop.IBus.session.GNOME.service.d/"
 	$(INSTALL) -d "$(DESTDIR)/usr/share/xdg-terminal-exec"
 	$(CP) usr/share/xdg-terminal-exec/regolith-xdg-terminals.list "$(DESTDIR)/usr/share/xdg-terminal-exec/"
 	$(INSTALL) -Dm644 debian/regolith-session-flashback.gsettings-override "$(DESTDIR)/usr/share/glib-2.0/schemas/10_regolith-session-flashback.gschema.override"
