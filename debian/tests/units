@@ -127,6 +127,18 @@ expect gnome-session-x11@regolith-x11.target BindsTo gnome-session.target
 expect regolith-wayland.service OnFailure gnome-session-shutdown.target
 expect regolith-wayland.service OnSuccess gnome-session-shutdown.target
 
+# i3 restarts in place, so it exits successfully only on 'i3-msg exit',
+# which ends the X11 session as 'swaymsg exit' ends the Wayland one. A crash
+# or a kill still starts i3 again; the x11-wm-exit test runs both.
+expect regolith-x11.service OnSuccess gnome-session-shutdown.target
+restart=$(unit_cat regolith-x11.service | sed -n 's/^Restart=//p' | tail -n 1)
+if [ "$restart" = on-failure ]; then
+    echo "ok: regolith-x11.service Restart=on-failure"
+else
+    echo "FAIL: regolith-x11.service has Restart=$restart, not on-failure"
+    fail=1
+fi
+
 # trawld restarts on its own. A hard dependency on it would stop sway each
 # time it does, and the OnSuccess= above would end the session; the
 # session-trawld-restart test runs that in a real session.
