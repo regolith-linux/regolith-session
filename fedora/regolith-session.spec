@@ -163,5 +163,5 @@ files for GNOME Flashback releases that still start them from autostart.
 %config(noreplace) /etc/xdg/autostart/gnome-flashback-polkit.desktop
 
 %changelog
-* Wed Dec 02 2026 Joseph Moon <joemoonmeta@meta.com> - 1.3.1-1
+* Thu Dec 03 2026 Joseph Moon <joemoonmeta@meta.com> - 1.3.1-1
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)
