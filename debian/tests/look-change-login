@@ -1,0 +1,190 @@
+#!/bin/sh
+# When the look in use changes (a newer look is installed, the look in use is
+# removed, or the user chooses another), the next X11 or Wayland login
+# applies its desktop settings once, and keeps the settings the user changed
+# since the last application. Logins in between apply nothing, and the user's
+# choice still wins. 'regolith-look set' and 'refresh' apply the look and
+# record it for the logins. An account from before this record keeps its
+# settings at its first login with it, and a login without any look starts
+# the window manager.
+# Creates throwaway look directories whose loader counts its runs, and runs
+# regolith-session-x11 under Xvfb and regolith-session-wayland with trawld,
+# the window manager stubbed out.
+set -eu
+
+tmp=${AUTOPKGTEST_TMP:-$(mktemp -d)}
+looks=/usr/share/regolith-look
+loader=$looks/autopkgtest-change_loader.sh
+export XDG_RUNTIME_DIR="$tmp/xdg"
+mkdir -p "$XDG_RUNTIME_DIR" "$tmp/bin" "$looks"
+chmod 700 "$XDG_RUNTIME_DIR"
+
+trap 'rm -rf "$looks"/autopkgtest-change-* "$loader"
+      [ -z "${xvfb-}" ] || kill "$xvfb" 2>/dev/null || true' EXIT
+
+# Without other looks installed, the test also logs in with no look at all.
+others=$(find "$looks" -mindepth 1 -maxdepth 1 -type d | wc -l)
+
+# The loader, as the packaged one, sets GSettings keys from the resources. It
+# also counts its runs in the user's home.
+cat > "$loader" <<'EOF'
+load_look() {
+    printf '%s\n' "$($RESOURCE_GETTER regolith.look)" >> "$HOME/loader-runs"
+    gsettings set org.gnome.desktop.interface gtk-theme "$($RESOURCE_GETTER gtk.theme_name)"
+    gsettings set org.gnome.desktop.interface icon-theme "$($RESOURCE_GETTER gtk.icon_theme_name)"
+}
+EOF
+
+Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp -noreset \
+    3>"$tmp/display" >"$tmp/xvfb.log" 2>&1 &
+xvfb=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$tmp/display" ] && break; sleep 0.5; done
+display=$(cat "$tmp/display")
+export DISPLAY=":$display"
+
+# The window manager is not under test: the login path ends when it returns.
+for stub in i3 sway; do
+    cat > "$tmp/bin/$stub" <<'EOF'
+#!/bin/sh
+echo "${0##*/}" >> "$HOME/wm-runs"
+EOF
+    chmod +x "$tmp/bin/$stub"
+done
+for stub in i3-msg swaymsg; do
+    printf '#!/bin/sh\nexit 0\n' > "$tmp/bin/$stub"
+    chmod +x "$tmp/bin/$stub"
+done
+
+cat > "$tmp/run" <<'EOF'
+#!/bin/sh
+# run <x11|wayland> <number of other looks>
+set -eu
+session=$1 others=$2 fail=0
+looks=/usr/share/regolith-look
+mkdir -p "$HOME"
+export XDG_SESSION_TYPE=$session
+if [ "$session" = x11 ]; then
+    export XDG_CURRENT_DESKTOP=Regolith:GNOME-Flashback:GNOME
+else
+    export XDG_CURRENT_DESKTOP=Regolith-Wayland:GNOME:sway
+    trawld >/dev/null 2>&1 &
+    trap "kill $! 2>/dev/null || true" EXIT
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        trawldb -q >/dev/null 2>&1 && break; sleep 0.5
+    done
+fi
+export PATH="$AUTOPKGTEST_TMP/bin:$PATH"
+
+install_look() { # install_look <name>: the most recently installed look
+    sleep 1
+    mkdir "$looks/autopkgtest-change-$1"
+    cat > "$looks/autopkgtest-change-$1/root" <<EOR
+regolith.look: $1
+gtk.theme_name: theme-$1
+gtk.icon_theme_name: icons-$1
+regolith.look.loader: $looks/autopkgtest-change_loader.sh
+EOR
+}
+remove_look() { rm -r "$looks/autopkgtest-change-$1"; }
+
+count() { if [ -f "$1" ]; then wc -l < "$1"; else echo 0; fi; }
+login() { # login <n>: a fresh resource database, then the login path
+    if [ "$session" = x11 ]; then
+        echo 'autopkgtest.display: ready' | xrdb -load
+    else
+        trawldb --remove
+    fi
+    wm=$(count "$HOME/wm-runs")
+    # NOTIFY_SOCKET marks the systemd-managed session (regolith-x11.service,
+    # regolith-wayland.service), which keeps PATH and runs trawld itself.
+    if ! NOTIFY_SOCKET="$AUTOPKGTEST_TMP/notify" \
+         timeout 60 "regolith-session-$session" >"$AUTOPKGTEST_TMP/login.log" 2>&1 \
+       || [ "$(count "$HOME/wm-runs")" -ne $((wm + 1)) ]; then
+        cat "$AUTOPKGTEST_TMP/login.log"
+        echo "FAIL: $session: login $1 did not start the window manager"
+        fail=1
+    fi
+}
+look() { # look <set|refresh> [<look>]
+    if ! regolith-look "$@" >"$AUTOPKGTEST_TMP/look.log" 2>&1; then
+        cat "$AUTOPKGTEST_TMP/look.log"
+        echo "FAIL: $session: regolith-look $* failed"
+        fail=1
+    fi
+}
+expect() { # expect <what> <loader runs so far> <gtk-theme> <icon-theme>
+    got="$(count "$HOME/loader-runs") $(gsettings get org.gnome.desktop.interface gtk-theme) $(gsettings get org.gnome.desktop.interface icon-theme)"
+    want="$2 '$3' '$4'"
+    if [ "$got" = "$want" ]; then
+        echo "ok: $session: $1: loader runs, gtk-theme, icon-theme: $got"
+    else
+        echo "FAIL: $session: $1: loader runs, gtk-theme, icon-theme: $got, expected $want"
+        fail=1
+    fi
+}
+
+if [ "$others" -eq 0 ]; then
+    login 0
+    if [ -e "$HOME/.local/state/regolith/applied-look" ]; then
+        echo "FAIL: $session: a login without a look recorded one"
+        fail=1
+    else
+        echo "ok: $session: a login without a look records none"
+    fi
+else
+    echo "skip: $session: other looks are installed, no login without a look"
+fi
+
+install_look a
+login 1
+expect "the first login applies the look" 1 theme-a icons-a
+
+gsettings set org.gnome.desktop.interface icon-theme my-icons
+install_look b
+login 2
+expect "a newer look is applied once, the user's icons kept" 2 theme-b my-icons
+login 3
+expect "the next login applies nothing" 2 theme-b my-icons
+
+look set autopkgtest-change-a
+expect "regolith-look set applies the chosen look" 3 theme-a icons-a
+login 4
+expect "the login after regolith-look set applies nothing" 3 theme-a icons-a
+
+install_look c
+login 5
+expect "a newer look does not replace the chosen one" 3 theme-a icons-a
+
+remove_look a
+login 6
+expect "removing the chosen look applies the newest one once" 4 theme-c icons-c
+login 7
+expect "the next login applies nothing" 4 theme-c icons-c
+
+gsettings set org.gnome.desktop.interface gtk-theme my-theme
+look refresh
+expect "regolith-look refresh applies the look again" 5 theme-c icons-c
+login 8
+expect "the login after regolith-look refresh applies nothing" 5 theme-c icons-c
+
+# An account that logged in before has the flags directory but no record.
+rm "$HOME/.local/state/regolith/applied-look"
+gsettings set org.gnome.desktop.interface gtk-theme my-theme
+login 9
+expect "an earlier account keeps its settings at its first login" 5 my-theme icons-c
+install_look d
+login 10
+expect "and follows the next look change" 6 theme-d icons-d
+
+exit $fail
+EOF
+chmod +x "$tmp/run"
+
+fail=0
+for session in x11 wayland; do
+    rm -rf "$looks"/autopkgtest-change-*
+    # dconf runs on the session bus, so HOME is set for the bus as well
+    HOME="$tmp/home-$session" AUTOPKGTEST_TMP="$tmp" \
+        dbus-run-session -- "$tmp/run" "$session" "$others" || fail=1
+done
+exit $fail
