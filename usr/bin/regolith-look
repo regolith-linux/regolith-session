@@ -72,20 +72,38 @@ set_look() {
         exit 1
     fi
 
-    # Unset any existing values
-    if [ -e "$USER_XRESOURCE_OVERRIDE_FILE" ]; then
-	# remove existing declaration comments
-        sed -i '/^!regolith.look.path/d' "$USER_XRESOURCE_OVERRIDE_FILE"
-
-        # disable existing declaration
-        sed -i 's/^regolith.look.path/\!regolith.look.path/g' "$USER_XRESOURCE_OVERRIDE_FILE"
+    # An override file that cannot be updated is left as it is, and named
+    # once: the refresh below does not name it again
+    if ! record_look "$USER_XRESOURCE_OVERRIDE_FILE"; then
+        xres_name_once "$USER_XRESOURCE_OVERRIDE_FILE" \
+            "Could not record the look in $USER_XRESOURCE_OVERRIDE_FILE, leaving it as it is"
     fi
-
-    # add new declaration
-    echo "regolith.look.path: $LOOK_PATH" >> "$USER_XRESOURCE_OVERRIDE_FILE"
 
     # refresh rebuilds the resources from the files, so it reads the new look
     refresh
+}
+
+# Write regolith.look.path into the override file, creating it and its
+# directory in a home without any Regolith configuration. Fails, leaving the
+# file as it is, if it is there but is not a regular file that can be read and
+# written.
+record_look() { # record_look <override file>
+    local file=$1
+    if [ -e "$file" ] || [ -L "$file" ]; then
+        [ -f "$file" ] && [ -r "$file" ] && [ -w "$file" ] || return 1
+
+        # Unset any existing values
+        # remove existing declaration comments
+        sed -i '/^!regolith.look.path/d' "$file" 2>/dev/null || return 1
+
+        # disable existing declaration
+        sed -i 's/^regolith.look.path/\!regolith.look.path/g' "$file" 2>/dev/null || return 1
+    else
+        mkdir -p "${file%/*}" 2>/dev/null || return 1
+    fi
+
+    # add new declaration
+    echo "regolith.look.path: $LOOK_PATH" 2>/dev/null >> "$file" || return 1
 }
 
 if [ "$COMMAND" == "refresh" ]; then

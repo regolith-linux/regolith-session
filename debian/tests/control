@@ -6,12 +6,12 @@ Depends: regolith-session-flashback,
          gnome-session-common,
          gnome-settings-daemon,
          desktop-file-utils
-Restrictions: allow-stderr
+Restrictions: allow-stderr, skippable
 
 Tests: session-unit-deps
 Depends: regolith-session-flashback,
          regolith-session-sway
-Restrictions: allow-stderr
+Restrictions: allow-stderr, skippable
 
 Tests: session-leader-monitor
 Depends: regolith-session-flashback,
@@ -43,6 +43,17 @@ Tests: stale-wm-sockets
 Depends: regolith-session-flashback,
          regolith-session-sway,
          dbus,
+         xvfb,
+         x11-xserver-utils
+Restrictions: allow-stderr
+
+Tests: gnome-session-register
+Depends: regolith-session-flashback,
+         regolith-session-sway,
+         dbus,
+         libglib2.0-bin,
+         python3-gi,
+         gir1.2-glib-2.0,
          xvfb,
          x11-xserver-utils
 Restrictions: allow-stderr
@@ -206,7 +217,7 @@ Depends: regolith-session-common,
          trawld,
          trawldb,
          trawlcat
-Restrictions: needs-root, allow-stderr
+Restrictions: needs-root, allow-stderr, skippable
 
 Tests: look-set
 Depends: regolith-session-common
@@ -225,7 +236,7 @@ Depends: regolith-session-common,
          regolith-session-sway,
          apt,
          dpkg
-Restrictions: allow-stderr
+Restrictions: allow-stderr, skippable
 
 Tests: xres-non-ascii
 Depends: regolith-session-common,

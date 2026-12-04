@@ -8,6 +8,9 @@
 # installed i3status-rs package ships.
 set -eu
 
+. "$(dirname "$0")/lib/packages.sh"
+pkg_detect
+
 config=/etc/regolith/i3status-rust/config.toml
 tmp=${AUTOPKGTEST_TMP:-$(mktemp -d)}
 
@@ -32,8 +35,7 @@ block_for() {
     esac
 }
 
-dpkg-query -W -f '${Recommends}\n' regolith-session-flashback \
-    | tr ',|' '\n\n' | sed 's/(.*//; s/[[:space:]]//g' \
+pkg_recommends regolith-session-flashback \
     | grep '^i3xrocks-' | sort -u > "$tmp/x11-packages"
 while read -r pkg; do block_for "$pkg"; done < "$tmp/x11-packages" \
     | sort -u > "$tmp/x11"
@@ -67,7 +69,7 @@ awk '
     END { flush() }
 ' "$config" | sort -u > "$tmp/wayland"
 
-version=$(dpkg-query -W -f '${Version}' i3status-rs)
+version=$(pkg_version i3status-rs)
 
 echo "X11 (regolith-session-flashback Recommends): $(tr '\n' ' ' < "$tmp/x11")"
 echo "Wayland ($config, i3status-rs $version): $(tr '\n' ' ' < "$tmp/wayland")"
@@ -82,7 +84,7 @@ fi
 comm -13 "$tmp/x11" "$tmp/wayland" > "$tmp/x11-missing"
 comm -23 "$tmp/x11" "$tmp/wayland" > "$tmp/wayland-missing"
 if [ ! -s "$tmp/x11-missing" ] \
-    && dpkg --compare-versions "$version" lt "$parity_version"; then
+    && pkg_version_lt "$version" "$parity_version"; then
     echo "SKIP: i3status-rs $version predates the sway bar config with the" \
         "same blocks as the X11 bar ($parity_version); its bar lacks:" \
         "$(tr '\n' ' ' < "$tmp/wayland-missing")"
