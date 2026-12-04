@@ -30,6 +30,20 @@ Depends: regolith-session-sway,
          systemd
 Restrictions: needs-root, isolation-container, allow-stderr, skippable
 
+Tests: x11-wm-exit
+Depends: regolith-session-flashback,
+         gnome-session-bin,
+         gnome-settings-daemon,
+         gnome-flashback,
+         dbus-user-session,
+         libpam-systemd,
+         procps,
+         systemd,
+         x11-utils,
+         xserver-xorg-core,
+         xserver-xorg-video-dummy
+Restrictions: needs-root, isolation-container, allow-stderr, skippable
+
 Tests: session-environment
 Depends: regolith-session-flashback,
          regolith-session-sway,
