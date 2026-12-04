@@ -21,8 +21,9 @@ gdm3_xrdb_fixup() {
 # the X resources; it answers D-Bus calls only after that. Make one call
 # before merging into the resources (a merge would race with its write) and
 # before starting i3. Without gsd-xsettings on the bus it fails at once.
+# A standalone session starts gsd-xsettings itself, also before i3.
 wait_for_xsettings() {
-    [ -n "${NOTIFY_SOCKET-}" ] || return 0
+    [ -n "${NOTIFY_SOCKET-}" ] || [ "${REGOLITH_SESSION_MODE-}" = standalone ] || return 0
     command -v busctl >/dev/null 2>&1 || return 0
     timeout 5 busctl --user --auto-start=no --timeout=5 call \
         org.gnome.SettingsDaemon.XSettings /org/gtk/Settings \

@@ -16,6 +16,16 @@ case ":${XDG_CONFIG_DIRS-}:" in
     *) export XDG_CONFIG_DIRS="/etc/xdg/xdg-$SESSION_TYPE:${XDG_CONFIG_DIRS:-/etc/xdg}" ;;
 esac
 
+# A user who is already logged in can start a second, independent session,
+# for example with startx on another console. gnome-session runs only one
+# session per user, so that session runs standalone. --standalone asks for
+# a standalone session in any case.
+# shellcheck source=/dev/null
+source /usr/lib/regolith/regolith-session-common.sh
+if standalone_session_wanted "$@"; then
+    exec /usr/lib/regolith/regolith-session-standalone x11
+fi
+
 if [ -f /etc/os-release ]; then
     # shellcheck disable=SC1091
     source /etc/os-release

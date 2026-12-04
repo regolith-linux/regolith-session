@@ -1,0 +1,671 @@
+#!/usr/bin/python3
+"""Forward per-user D-Bus services from a standalone session's bus.
+
+A standalone Regolith session (see regolith-session-standalone) runs on a
+D-Bus session bus of its own. Some services exist once per user, because they
+own per-user files, mounts or sockets: dconf, the secrets service
+(gnome-keyring), the permission store, the document portal and gvfs. Started
+a second time on the session's bus, they lose writes (two dconf-service on one
+database), fight over their FUSE mounts, or never start (gnome-keyring finds
+the running daemon and gives up).
+
+This owns those names on the session's bus and forwards every message to the
+single instance on the user's bus:
+
+- method calls from the session's programs, with their replies; file
+  descriptors pass both ways;
+- broadcast signals of the services, to the session's bus;
+- signals and method calls that a service sends to one client (a prompt's
+  Completed signal, a gvfs mount operation's questions), to that client.
+
+Each client of the session's bus gets a connection of its own to the user's
+bus, so the services see one peer per client, and drop its state when it goes
+away. Unique bus names in messages are translated between the buses: a
+client's name to its connection on the user's bus, a service's to the bridge's
+connection that owns the service's name, and any other peer on the user's bus
+(gvfs hands out the names of its backends) to a connection the bridge opens
+on the session's bus for it.
+
+Sandboxed clients (flatpak, snap) are refused: the services would take the
+bridge, an unsandboxed process, for the caller and give it a host program's
+rights.
+
+gnome-keyring asks for passwords and confirmations through the gcr prompter
+on the user's bus, org.gnome.keyring.SystemPrompter, which shows its windows
+on the display of the session that started it, normally the first. So while
+a program of this session waits for such a prompt (from its call to a secret
+prompt's Prompt method until the prompt's Completed signal, or during the
+secret portal's RetrieveSecret), the bridge owns that name on the user's bus
+and passes gnome-keyring's calls to the prompter of this session's bus, which
+shows the prompt on this session's display. Afterwards it gives the name up
+again. If the first session's prompter is still running (it exits 10 seconds
+after its last prompt), the bridge waits for the name for up to
+PROMPTER_WAIT seconds before it lets the program's call through.
+
+  regolith-session-bus-bridge --list-names --user-bus ADDRESS
+      print the names to bridge: those of NAMES and NAME_PREFIXES that the
+      user's bus can start (of NAMES, also those it already has)
+  regolith-session-bus-bridge --user-bus ADDRESS --names NAME,...
+      run the bridge; the session's bus starts it (DBUS_STARTER_ADDRESS)
+"""
+
+import argparse
+import functools
+import os
+import re
+import signal
+import sys
+
+import gi
+
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+try:
+    gi.require_version("GLibUnix", "2.0")
+    from gi.repository import GLibUnix  # noqa: E402
+
+    signal_add = GLibUnix.signal_add
+except (ValueError, ImportError, AttributeError):
+    # Before GLib 2.80 there is no GLibUnix; before PyGObject 3.56 (Fedora 43)
+    # it has no signal_add
+    signal_add = GLib.unix_signal_add
+
+# The per-user services, in the order in which a name is picked for the
+# signals of a process that owns several (gnome-keyring owns three).
+NAMES = [
+    "ca.desrt.dconf",
+    "org.freedesktop.secrets",
+    "org.gnome.keyring",
+    "org.freedesktop.impl.portal.Secret",
+    "org.freedesktop.impl.portal.PermissionStore",
+    "org.freedesktop.portal.Documents",
+]
+NAME_PREFIXES = ["org.gtk.vfs."]
+
+# gnome-keyring's names, and what a program calls on them to get a prompt
+SECRET_NAMES = {"org.freedesktop.secrets", "org.gnome.keyring", "org.freedesktop.impl.portal.Secret"}
+PROMPTING_CALLS = {
+    ("org.freedesktop.Secret.Prompt", "Prompt"),
+    ("org.freedesktop.impl.portal.Secret", "RetrieveSecret"),
+}
+PROMPT_INTERFACE = "org.freedesktop.Secret.Prompt"
+# The gcr prompter that gnome-keyring calls on the user's bus
+PROMPTER_NAME = "org.gnome.keyring.SystemPrompter"
+PROMPTER_WAIT = 12
+
+DBUS_NAME = "org.freedesktop.DBus"
+DBUS_PATH = "/org/freedesktop/DBus"
+UNIQUE_NAME = re.compile(r":[0-9]+\.[0-9]+")
+CONNECTION_FLAGS = (
+    Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+    | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
+)
+METHOD_CALL = Gio.DBusMessageType.METHOD_CALL
+SIGNAL = Gio.DBusMessageType.SIGNAL
+NO_REPLY_EXPECTED = Gio.DBusMessageFlags.NO_REPLY_EXPECTED
+NO_AUTO_START = Gio.DBusMessageFlags.NO_AUTO_START
+SEND = Gio.DBusSendMessageFlags.NONE
+NO_TIMEOUT = GLib.MAXINT
+
+
+def log(message):
+    print(f"regolith-session-bus-bridge: {message}", file=sys.stderr, flush=True)
+
+
+def connect(address):
+    connection = Gio.DBusConnection.new_for_address_sync(address, CONNECTION_FLAGS, None, None)
+    connection.set_exit_on_close(False)
+    return connection
+
+
+def bus_call(connection, method, args, reply_type):
+    return connection.call_sync(
+        DBUS_NAME, DBUS_PATH, DBUS_NAME, method, args,
+        GLib.VariantType.new(reply_type), Gio.DBusCallFlags.NONE, 5000, None,
+    ).unpack()
+
+
+def add_match(connection, rule):
+    bus_call(connection, "AddMatch", GLib.Variant("(s)", (rule,)), "()")
+
+
+def wanted(name):
+    return name in NAMES or any(name.startswith(p) for p in NAME_PREFIXES)
+
+
+def order(name):
+    return (NAMES.index(name), name) if name in NAMES else (len(NAMES), name)
+
+
+def list_names(user_address):
+    """The names to bridge: those the user's bus can start, and of NAMES
+    also those it already has (gvfs' backends own names of their own while
+    they run, org.gtk.vfs.mountpoint_<pid>; those aren't services)"""
+    user = connect(user_address)
+    names = set(bus_call(user, "ListActivatableNames", None, "(as)")[0])
+    names |= set(bus_call(user, "ListNames", None, "(as)")[0]) & set(NAMES)
+    user.close_sync(None)
+    return sorted((n for n in names if wanted(n)), key=order)
+
+
+def map_names(value, translate):
+    """value with each string that is a unique bus name replaced by
+    translate(name), where that isn't None"""
+    if ":" not in value.print_(False):
+        return value
+    kind = value.get_type_string()
+    if kind == "s":
+        name = value.get_string()
+        if UNIQUE_NAME.fullmatch(name):
+            other = translate(name)
+            if other is not None:
+                return GLib.Variant("s", other)
+        return value
+    if not value.is_container():
+        return value
+    children = [map_names(value.get_child_value(i), translate) for i in range(value.n_children())]
+    if kind.startswith("("):
+        return GLib.Variant.new_tuple(*children)
+    if kind.startswith("{"):
+        return GLib.Variant.new_dict_entry(children[0], children[1])
+    if kind == "v":
+        return GLib.Variant.new_variant(children[0])
+    if kind.startswith("a"):
+        return GLib.Variant.new_array(value.get_type().element(), children)
+    if kind.startswith("m"):
+        return GLib.Variant.new_maybe(value.get_type().element(), children[0] if children else None)
+    return value
+
+
+def sandboxed(pid):
+    """Whether pid runs in a flatpak or snap sandbox, judged as
+    xdg-desktop-portal does"""
+    if os.path.exists(f"/proc/{pid}/root/.flatpak-info"):
+        return True
+    try:
+        with open(f"/proc/{pid}/cgroup", encoding="utf-8", errors="replace") as cgroup:
+            return any("/snap." in line for line in cgroup)
+    except OSError:
+        return False
+
+
+class Client:
+    """A program on the session's bus, and its connection to the user's bus"""
+
+    def __init__(self, name):
+        self.name = name
+        self.user = None
+        self.refused = None
+
+
+class Bridge:
+    def __init__(self, private_address, user_address, names):
+        self.private_address = private_address
+        self.user_address = user_address
+        self.loop = GLib.MainLoop()
+        self.clients = {}  # name on the session's bus -> Client
+        self.client_of = {}  # a client's name on the user's bus -> Client
+        self.services = {}  # bridged name -> its connection on the session's bus
+        self.owners = {}  # bridged name -> its owner on the user's bus
+        self.aliases = {}  # peer on the user's bus -> its connection on the session's bus
+        self.alias_of = {}  # an alias' name on the session's bus -> the peer
+
+        # Prompts (see the module's description)
+        self.prompter = None  # the connection that owns or waits for PROMPTER_NAME
+        self.prompter_owned = False
+        self.prompts = set()  # (client, prompt path or call serial) waiting for a prompt
+        self.prompting = set()  # (caller on the user's bus, callback path) between
+        #                         BeginPrompting and StopPrompting
+        self.held = []  # (connection, destination, message) waiting for the name
+        self.held_timeout = 0
+        self.release_timeout = 0
+
+        # Programs leaving the session's bus
+        self.control = connect(private_address)
+        self.control.connect("closed", self.on_closed, "the session's bus")
+        self.control.add_filter(self.control_filter)
+        add_match(self.control, f"type='signal',sender='{DBUS_NAME}',member='NameOwnerChanged'")
+
+        # The services' broadcast signals, and peers leaving the user's bus
+        self.user = connect(user_address)
+        self.user.connect("closed", self.on_closed, "the user's bus")
+        self.user.add_filter(self.user_filter)
+        add_match(self.user, f"type='signal',sender='{DBUS_NAME}',member='NameOwnerChanged'")
+        for name in names:
+            add_match(self.user, f"type='signal',sender='{name}'")
+            self.owners[name] = self.get_owner(name)
+
+        for name in names:
+            connection = connect(private_address)
+            connection.add_filter(self.service_filter, name)
+            reply = bus_call(connection, "RequestName", GLib.Variant("(su)", (name, 4)), "(u)")[0]
+            if reply != 1:  # another bridge or service has it
+                connection.close_sync(None)
+                continue
+            connection.connect("closed", self.on_closed, "the session's bus")
+            self.services[name] = connection
+        self.service_names = {c.get_unique_name(): n for n, c in self.services.items()}
+
+    def get_owner(self, name):
+        try:
+            return bus_call(self.user, "GetNameOwner", GLib.Variant("(s)", (name,)), "(s)")[0]
+        except GLib.Error:
+            return ""
+
+    def on_closed(self, _connection, _remote, _error, what):
+        log(f"{what} closed")
+        self.loop.quit()
+
+    def quit(self):
+        self.loop.quit()
+        return GLib.SOURCE_REMOVE
+
+    def run(self):
+        if not self.services:
+            log("all names are taken, exiting")
+            return
+        signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.quit)
+        signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self.quit)
+        self.loop.run()
+
+    # Filters run in GDBus's worker threads: hand the messages to the main
+    # loop, in order, and keep GDBus from answering them itself.
+
+    def service_filter(self, _connection, message, incoming, name):
+        if incoming and message.get_message_type() == METHOD_CALL:
+            GLib.idle_add(self.from_client, self.services[name], name, message)
+            return None
+        return message
+
+    def alias_filter(self, connection, message, incoming, peer):
+        if incoming and message.get_message_type() == METHOD_CALL:
+            GLib.idle_add(self.from_client, connection, peer, message)
+            return None
+        return message
+
+    def client_filter(self, connection, message, incoming, client):
+        if not incoming or message.get_sender() == DBUS_NAME:
+            return message
+        kind = message.get_message_type()
+        if kind == METHOD_CALL or (
+            kind == SIGNAL and message.get_destination() == connection.get_unique_name()
+        ):
+            GLib.idle_add(self.to_client, client, message)
+            return None
+        return message
+
+    def user_filter(self, _connection, message, incoming):
+        if not incoming or message.get_message_type() != SIGNAL:
+            return message
+        if message.get_sender() == DBUS_NAME:
+            if message.get_member() == "NameOwnerChanged":
+                GLib.idle_add(self.on_user_name_changed, message)
+            return message
+        GLib.idle_add(self.broadcast, message)
+        return None
+
+    def control_filter(self, _connection, message, incoming):
+        if (incoming and message.get_message_type() == SIGNAL
+                and message.get_sender() == DBUS_NAME
+                and message.get_member() == "NameOwnerChanged"):
+            GLib.idle_add(self.on_private_name_changed, message)
+        return message
+
+    # Names
+
+    def client(self, name):
+        """The Client for name on the session's bus, None if it is gone"""
+        client = self.clients.get(name)
+        if client:
+            return client
+        client = Client(name)
+        try:
+            creds = bus_call(
+                self.control, "GetConnectionCredentials", GLib.Variant("(s)", (name,)), "(a{sv})"
+            )[0]
+        except GLib.Error as error:
+            log(f"no credentials for {name}: {error.message}")
+            return None
+        pid = creds.get("ProcessID")
+        if pid is None or sandboxed(pid):
+            client.refused = f"pid {pid}"
+        else:
+            client.user = connect(self.user_address)
+            client.user.add_filter(self.client_filter, client)
+            self.client_of[client.user.get_unique_name()] = client
+        self.clients[name] = client
+        return client
+
+    def alias(self, peer):
+        """The bridge's connection on the session's bus that stands for peer,
+        a connection on the user's bus without a bridged name"""
+        connection = self.aliases.get(peer)
+        if connection is None:
+            try:
+                bus_call(self.user, "GetNameOwner", GLib.Variant("(s)", (peer,)), "(s)")
+            except GLib.Error:
+                return None
+            connection = connect(self.private_address)
+            connection.add_filter(self.alias_filter, peer)
+            self.aliases[peer] = connection
+            self.alias_of[connection.get_unique_name()] = peer
+        return connection
+
+    def service_for(self, sender):
+        """The bridged name whose owner on the user's bus is sender"""
+        for name in self.services:
+            if self.owners.get(name) == sender:
+                return name
+        return None
+
+    def connection_for(self, sender):
+        """The connection on the session's bus that stands for sender, a
+        connection on the user's bus"""
+        name = self.service_for(sender)
+        if name is not None:
+            return self.services[name]
+        return self.alias(sender) or self.control
+
+    def to_user_name(self, client, name):
+        """Translate a unique name on the session's bus for the user's bus"""
+        if name == client.name:
+            return client.user.get_unique_name()
+        if name in self.alias_of:
+            return self.alias_of[name]
+        if name in self.service_names:
+            return self.owners.get(self.service_names[name]) or None
+        other = self.clients.get(name)
+        if other is not None and other.user is not None:
+            return other.user.get_unique_name()
+        return None
+
+    def to_private_name(self, name):
+        """Translate a unique name on the user's bus for the session's bus"""
+        client = self.client_of.get(name)
+        if client is not None:
+            return client.name
+        connection = self.connection_for(name)
+        return connection.get_unique_name() if connection is not self.control else None
+
+    def on_private_name_changed(self, message):
+        name, _old, new = message.get_body().unpack()
+        if not new and name in self.clients:
+            client = self.clients.pop(name)
+            if client.user:
+                self.client_of.pop(client.user.get_unique_name(), None)
+                client.user.close(None, None, None)
+            self.prompts = {p for p in self.prompts if p[0] != name}
+            self.release_prompter()
+        return False
+
+    def on_user_name_changed(self, message):
+        name, _old, new = message.get_body().unpack()
+        if name in self.owners:
+            self.owners[name] = new
+        if not new and name in self.aliases:
+            connection = self.aliases.pop(name)
+            self.alias_of.pop(connection.get_unique_name(), None)
+            connection.close(None, None, None)
+        if not new and any(p[0] == name for p in self.prompting):
+            self.prompting = {p for p in self.prompting if p[0] != name}
+            self.release_prompter()
+        return False
+
+    # Session's bus -> user's bus
+
+    def from_client(self, connection, destination, message):
+        """A client's call to destination (a bridged name, or a peer on the
+        user's bus), arrived on connection"""
+        sender = message.get_sender()
+        client = self.client(sender)
+        if client is None or client.refused:
+            if client is not None:
+                log(f"refusing {sender} ({client.refused}): sandboxed")
+            if not message.get_flags() & NO_REPLY_EXPECTED:
+                connection.send_message(Gio.DBusMessage.new_method_error_literal(
+                    message, "org.freedesktop.DBus.Error.AccessDenied",
+                    "Sandboxed programs can't reach the user's per-user services "
+                    "from a standalone session"), SEND)
+            return False
+        done = None
+        if (destination in SECRET_NAMES
+                and (message.get_interface(), message.get_member()) in PROMPTING_CALLS):
+            prompt = (client.name, message.get_path()
+                      if message.get_interface() == PROMPT_INTERFACE else message.get_serial())
+            self.prompts.add(prompt)
+            done = functools.partial(self.prompt_replied, prompt)
+            if not self.hold_prompter():
+                self.held.append((connection, destination, message, done))
+                return False
+        self.forward(client, connection, destination, message, done)
+        return False
+
+    def forward(self, client, connection, destination, message, done=None):
+        out = message.copy()
+        out.set_destination(destination)
+        out.set_flags(out.get_flags() & ~NO_AUTO_START)
+        body = out.get_body()
+        if body is not None:
+            out.set_body(map_names(body, lambda n: self.to_user_name(client, n)))
+        if message.get_flags() & NO_REPLY_EXPECTED:
+            client.user.send_message(out, SEND)
+            if done:
+                done(False)
+        else:
+            client.user.send_message_with_reply(
+                out, SEND, NO_TIMEOUT, None, self.reply_to, (connection, message, True, done))
+
+    def reply_to(self, source, result, data):
+        """Pass the reply to a forwarded call back to the caller"""
+        connection, call, to_private, done = data
+        try:
+            reply = source.send_message_with_reply_finish(result)
+        except GLib.Error as error:
+            reply = None
+            out = Gio.DBusMessage.new_method_error_literal(
+                call, "org.freedesktop.DBus.Error.NoReply", error.message)
+        else:
+            out = reply.copy()
+            out.set_reply_serial(call.get_serial())
+            out.set_destination(call.get_sender())
+            body = out.get_body()
+            if body is not None and to_private:
+                out.set_body(map_names(body, self.to_private_name))
+        try:
+            connection.send_message(out, SEND)
+        except GLib.Error as error:
+            log(f"cannot pass on a reply: {error.message}")
+        if done:
+            done(reply is None or reply.get_message_type() == Gio.DBusMessageType.ERROR)
+
+    # User's bus -> session's bus
+
+    def broadcast(self, message):
+        name = self.service_for(message.get_sender())
+        if name is None:
+            for known in self.owners:
+                self.owners[known] = self.get_owner(known)
+            name = self.service_for(message.get_sender())
+        if name is None:
+            return False
+        out = message.copy()
+        out.set_destination(None)
+        body = out.get_body()
+        if body is not None:
+            out.set_body(map_names(body, self.to_private_name))
+        self.services[name].send_message(out, SEND)
+        return False
+
+    def to_client(self, client, message):
+        """A service's unicast signal or method call to one client"""
+        if self.clients.get(client.name) is not client:
+            return False
+        connection = self.connection_for(message.get_sender())
+        out = message.copy()
+        out.set_destination(client.name)
+        body = out.get_body()
+        if body is not None:
+            out.set_body(map_names(body, self.to_private_name))
+        if message.get_message_type() == SIGNAL or message.get_flags() & NO_REPLY_EXPECTED:
+            connection.send_message(out, SEND)
+        else:
+            connection.send_message_with_reply(
+                out, SEND, NO_TIMEOUT, None, self.reply_to, (client.user, message, False, None))
+        if (message.get_message_type() == SIGNAL and message.get_interface() == PROMPT_INTERFACE
+                and message.get_member() == "Completed"):
+            self.prompt_done((client.name, message.get_path()), True)
+        return False
+
+    # Prompts: gnome-keyring's prompter calls -> this session's prompter
+
+    def hold_prompter(self):
+        """Own PROMPTER_NAME on the user's bus, or wait for it. Whether it
+        is owned now"""
+        if self.release_timeout:
+            GLib.source_remove(self.release_timeout)
+            self.release_timeout = 0
+        if self.prompter is None:
+            try:
+                self.prompter = connect(self.user_address)
+                self.prompter.add_filter(self.prompter_filter)
+                reply = bus_call(self.prompter, "RequestName",
+                                 GLib.Variant("(su)", (PROMPTER_NAME, 0)), "(u)")[0]
+            except GLib.Error as error:
+                log(f"cannot ask for {PROMPTER_NAME}: {error.message}")
+                return True
+            self.prompter_owned = reply in (1, 4)  # the primary owner, or already it
+            if not self.prompter_owned:
+                log(f"waiting for {PROMPTER_NAME}, which another prompter has")
+        if not self.prompter_owned and not self.held_timeout:
+            self.held_timeout = GLib.timeout_add_seconds(PROMPTER_WAIT, self.let_held_through)
+        return self.prompter_owned
+
+    def let_held_through(self):
+        """Forward the calls that waited for PROMPTER_NAME"""
+        if self.held_timeout:
+            GLib.source_remove(self.held_timeout)
+            self.held_timeout = 0
+        held, self.held = self.held, []
+        for connection, destination, message, done in held:
+            client = self.clients.get(message.get_sender())
+            if client is not None and client.user is not None:
+                self.forward(client, connection, destination, message, done)
+            else:
+                done(True)
+        return GLib.SOURCE_REMOVE
+
+    def prompt_replied(self, prompt, error):
+        """A prompt ends with its Completed signal (see to_client); a call
+        that fails, and RetrieveSecret, end with the reply"""
+        self.prompt_done(prompt, error or isinstance(prompt[1], int))
+
+    def prompt_done(self, prompt, ended):
+        if ended:
+            self.prompts.discard(prompt)
+            self.release_prompter()
+
+    def prompting_stopped(self, stopped, _error):
+        self.prompting.discard(stopped)
+        self.release_prompter()
+
+    def release_prompter(self):
+        """Give PROMPTER_NAME up soon, once nothing waits for a prompt"""
+        if self.prompter is None or self.prompts or self.prompting or self.held:
+            return
+        if not self.release_timeout:
+            self.release_timeout = GLib.timeout_add(500, self.give_up_prompter)
+
+    def give_up_prompter(self):
+        self.release_timeout = 0
+        if self.prompter is not None and not (self.prompts or self.prompting or self.held):
+            self.prompter.close(None, None, None)
+            self.prompter = None
+            self.prompter_owned = False
+        return GLib.SOURCE_REMOVE
+
+    def prompter_filter(self, connection, message, incoming):
+        if not incoming:
+            return message
+        kind = message.get_message_type()
+        if kind == METHOD_CALL:
+            GLib.idle_add(self.to_prompter, connection, message)
+            return None
+        if (kind == SIGNAL and message.get_sender() == DBUS_NAME
+                and message.get_member() in ("NameAcquired", "NameLost")
+                and message.get_body().unpack()[0] == PROMPTER_NAME):
+            GLib.idle_add(self.on_prompter_name, connection, message.get_member() == "NameAcquired")
+        return message
+
+    def on_prompter_name(self, connection, acquired):
+        if connection is self.prompter:
+            self.prompter_owned = acquired
+            if acquired and self.held:
+                self.let_held_through()
+        return False
+
+    def to_prompter(self, connection, message):
+        """gnome-keyring's call to the prompter: on to this session's"""
+        caller = message.get_sender()
+        alias = self.alias(caller)
+        if alias is None:
+            return False
+        member = message.get_member()
+        if member == "BeginPrompting":
+            self.prompting.add((caller, message.get_body().unpack()[0]))
+        out = message.copy()
+        out.set_destination(PROMPTER_NAME)
+        out.set_flags(out.get_flags() & ~NO_AUTO_START)
+        body = out.get_body()
+        if body is not None:
+            out.set_body(map_names(body, self.to_private_name))
+        done = None
+        if member == "StopPrompting":
+            done = functools.partial(self.prompting_stopped, (caller, message.get_body().unpack()[0]))
+        if message.get_flags() & NO_REPLY_EXPECTED:
+            alias.send_message(out, SEND)
+            if done:
+                done(False)
+        else:
+            alias.send_message_with_reply(
+                out, SEND, NO_TIMEOUT, None, self.reply_to, (connection, message, False, done))
+        return False
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n", maxsplit=1)[0])
+    parser.add_argument("--user-bus", required=True, help="address of the user's bus")
+    parser.add_argument("--names", help="comma-separated names to own and forward")
+    parser.add_argument("--list-names", action="store_true",
+                        help="print the names to bridge and exit")
+    args = parser.parse_args()
+
+    if args.list_names:
+        try:
+            print("\n".join(list_names(args.user_bus)))
+        except GLib.Error as error:
+            log(f"cannot read the user's bus: {error.message}")
+            return 1
+        return 0
+
+    private = os.environ.get("DBUS_STARTER_ADDRESS") or os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+    if not private or not args.names:
+        log("needs the session's bus (DBUS_STARTER_ADDRESS) and --names")
+        return 2
+    if private == args.user_bus:
+        log("the session's bus is the user's bus, nothing to bridge")
+        return 2
+    names = [n for n in args.names.split(",") if wanted(n)]
+    try:
+        bridge = Bridge(private, args.user_bus, names)
+    except GLib.Error as error:
+        log(f"cannot start: {error.message}")
+        return 1
+    log(f"forwarding {', '.join(bridge.services)} to the user's bus")
+    bridge.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
