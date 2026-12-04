@@ -3,6 +3,9 @@
 
 set -Eeu -o pipefail
 
+# The locations of the X resource sources, as the session uses them
+source /usr/lib/regolith/regolith-session-common.sh
+
 print_file() {
   if [ -f "$1" ]; then
     echo "--- $1:"
@@ -10,6 +13,48 @@ print_file() {
   else
     echo "--- [$1 does not exist]"
   fi
+}
+
+# Print an X resource source of the login, marked as found (with what it holds,
+# unless the login does not merge it), absent, or present but unusable: there,
+# but not a readable regular file, so that the login passes over it.
+print_xres_source() { # print_xres_source <file> [why the login does not merge it]
+  if [ -f "$1" ] && [ -r "$1" ]; then
+    if [ -n "${2-}" ]; then
+      echo "--- [$1: found, not merged: $2]"
+    else
+      echo "--- $1: found"
+      cat "$1"
+    fi
+  elif [ -e "$1" ] || [ -L "$1" ]; then
+    echo "--- [$1: present but unusable, not a readable file]"
+  else
+    echo "--- [$1: absent]"
+  fi
+}
+
+# Print the system sources a login without a display manager merges, in the
+# order it merges them
+print_system_xres_sources() {
+  local snippet
+  if [ -d "$SYSTEM_XRESOURCES" ]; then
+    if [ -r "$SYSTEM_XRESOURCES" ] && [ -x "$SYSTEM_XRESOURCES" ]; then
+      echo "--- $SYSTEM_XRESOURCES: found, a directory of snippets"
+      while IFS= read -r snippet; do
+        print_xres_source "$SYSTEM_XRESOURCES/$snippet"
+      done < <(system_xres_snippets "$SYSTEM_XRESOURCES")
+    else
+      echo "--- [$SYSTEM_XRESOURCES: present but unusable, not a readable directory]"
+    fi
+    print_xres_source "$VENDOR_SYSTEM_XRESOURCES" "$SYSTEM_XRESOURCES exists"
+  elif [ -e "$SYSTEM_XRESOURCES" ] || [ -L "$SYSTEM_XRESOURCES" ]; then
+    print_xres_source "$SYSTEM_XRESOURCES"
+    print_xres_source "$VENDOR_SYSTEM_XRESOURCES" "$SYSTEM_XRESOURCES exists"
+  else
+    print_xres_source "$SYSTEM_XRESOURCES"
+    print_xres_source "$VENDOR_SYSTEM_XRESOURCES"
+  fi
+  print_xres_source "$XINIT_SYSTEM_XRESOURCES"
 }
 
 print_settings() {
@@ -49,8 +94,12 @@ uname -a
 print_file /etc/lsb-release
 
 echo "--- Xresources"
-print_file "$HOME/.Xresources"
-print_file "$HOME/.config/regolith3/Xresources"
+# The sources a login merges, in order: the system ones (unless a display
+# manager has loaded them), then the user's
+print_system_xres_sources
+print_xres_source "$BASELINE_XDEFAULTS_FILE"
+print_xres_source "$BASELINE_XRESOURCE_FILE"
+print_xres_source "$USER_XRESOURCE_OVERRIDE_FILE"
 print_file "$HOME/.cache/regolith3/Xresources-generated"
 
 if $report_sway; then

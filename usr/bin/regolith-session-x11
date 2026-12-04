@@ -11,7 +11,7 @@ gdm3_xrdb_fixup() {
     else # TODO(kgilmer) ~ consider further predication upon distro/codename if reason to believe following codeblock might cause harm
         echo "xrdb appears to not be running. Manually initializing.."
 
-        load_system_xres
+        load_system_xres # /etc/X11/Xresources and the other layouts, as startx does
     fi
 }
 
@@ -37,7 +37,7 @@ if [ -z "${NOTIFY_SOCKET-}" ]; then
   # When gnome-session respawns us after i3 crashed, the client is still
   # registered and this fails with AlreadyRegistered; i3 must start anyway.
   if [ -n "${DESKTOP_AUTOSTART_ID-}" ]; then
-      dbus-send --print-reply --session --dest=org.gnome.SessionManager "/org/gnome/SessionManager" org.gnome.SessionManager.RegisterClient "string:Regolith-X11" "string:$DESKTOP_AUTOSTART_ID" \
+      gdbus call --session --dest org.gnome.SessionManager --object-path /org/gnome/SessionManager --method org.gnome.SessionManager.RegisterClient "Regolith-X11" "$DESKTOP_AUTOSTART_ID" \
           || echo "Could not register with gnome-session, continuing"
   fi
 
@@ -50,7 +50,7 @@ clear_wm_sockets    # SWAYSOCK and I3SOCK of an earlier session
 wait_for_xsettings  # Xft.dpi at the display scale, before i3 reads it
 
 gdm3_xrdb_fixup     # Remove when https://bugs.launchpad.net/ubuntu/+source/gdm3/+bug/1955850 is fixed
-load_i3_resources   # ~/.Xresources, ~/.config/regolith3/Xresources and the look, as 'regolith-look refresh' does
+load_i3_resources   # ~/.Xdefaults, ~/.Xresources, ~/.config/regolith3/Xresources and the look, as 'regolith-look refresh' does
 
 UPDATE_FLAG_DIR="$HOME/.config/regolith3/flags"
 if [ ! -e "$UPDATE_FLAG_DIR" ]; then

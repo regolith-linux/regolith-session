@@ -28,7 +28,18 @@
 # testbed change. "dpkg --install" is no use here: it unpacks a package that
 # an installed package Breaks, and only refuses to configure it, which leaves
 # the stand-in unpacked in place of the real package.
+#
+# Breaks/Replaces and apt's upgrade planning are Debian packaging. The rpm
+# packages of the session have no such relations, so on an rpm system there
+# is nothing to check and the test skips.
 set -eu
+
+. "$(dirname "$0")/lib/packages.sh"
+pkg_detect
+if [ "$PKG_SYSTEM" != dpkg ]; then
+    echo "SKIP: the session is installed from rpm packages, which have no Breaks/Replaces relations for apt to plan upgrades with"
+    exit 77
+fi
 
 tmp=${AUTOPKGTEST_TMP:-$(mktemp -d)}
 fail=0
