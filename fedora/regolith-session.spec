@@ -19,7 +19,7 @@ It is based on https://github.com/deuill/i3-gnome-flashback.
 %package -n regolith-session-flashback
 Summary:        Regolith customized gnome-flashback session
 Requires:       i3
-Requires:       dbus
+Requires:       (dbus and dbus-tools)
 Requires:       glib2
 Requires:       gnome-flashback
 Requires:       gnome-session
@@ -62,7 +62,7 @@ It is based on https://github.com/deuill/i3-gnome-flashback.
 
 %package -n regolith-session-sway
 Summary:        Regolith customized SwayWM session
-Requires:       dbus
+Requires:       (dbus and dbus-tools)
 Requires:       glib2
 Requires:       gnome-session
 Requires:       gnome-settings-daemon
@@ -120,6 +120,9 @@ files for GNOME Flashback releases that still start them from autostart.
 %make_install -f fedora/Makefile PREFIX=%{_prefix} LIBDIR=%{_libdir} SYSCONFDIR=%{_sysconfdir}
 
 %files -n regolith-session-flashback
+%dir /usr/lib/systemd/user/gnome-initial-setup-first-login.service.d
+%dir /usr/lib/systemd/user/gnome-initial-setup-upgrade-login.service.d
+%dir /usr/lib/systemd/user/org.freedesktop.IBus.session.GNOME.service.d
 %config(noreplace) /etc/xdg/xdg-regolith-x11
 /usr/lib/systemd/user/gnome-session@regolith-x11.target.d
 /usr/share/themes/Regolith
@@ -139,6 +142,9 @@ files for GNOME Flashback releases that still start them from autostart.
 /usr/share/xsessions/regolith-x11.desktop
 
 %files -n regolith-session-sway
+%dir /usr/lib/systemd/user/gnome-initial-setup-first-login.service.d
+%dir /usr/lib/systemd/user/gnome-initial-setup-upgrade-login.service.d
+%dir /usr/lib/systemd/user/org.freedesktop.IBus.session.GNOME.service.d
 %config(noreplace) /etc/xdg/xdg-regolith-wayland
 /usr/lib/systemd/user/gnome-session@regolith-wayland.target.d
 /usr/bin/regolith-session-wayland
@@ -153,6 +159,7 @@ files for GNOME Flashback releases that still start them from autostart.
 /usr/share/wayland-sessions/regolith-wayland.desktop
 
 %files -n regolith-session-common
+%dir /usr/lib/regolith
 /usr/bin/regolith-diagnostic
 /usr/bin/regolith-look
 /usr/lib/regolith/regolith-session-common.sh
@@ -164,5 +171,5 @@ files for GNOME Flashback releases that still start them from autostart.
 %config(noreplace) /etc/xdg/autostart/gnome-flashback-polkit.desktop
 
 %changelog
-* Fri Dec 04 2026 Joseph Moon <joemoonmeta@meta.com> - 1.3.1-1
+* Sat Dec 05 2026 Joseph Moon <joemoonmeta@meta.com> - 1.3.1-1
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)
