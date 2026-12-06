@@ -32,7 +32,6 @@ Requires:       xdg-terminal-exec
 Requires:       (xrdb and xset and xrandr)
 Requires:       (xorg-x11-server-Xorg and xorg-x11-drv-libinput)
 Requires:       xrescat
-Recommends:     gnome-terminal
 Recommends:     i3-next-workspace
 Recommends:     i3xrocks-battery
 Recommends:     i3xrocks-cpu-usage
@@ -78,7 +77,6 @@ Requires:       trawld
 Requires:       trawldb
 Requires:       wl-clipboard
 Recommends:     sway-audio-idle-inhibit >= 2.0.0
-Recommends:     foot
 Recommends:     regolith-default-settings
 Recommends:     regolith-wm-rofication-ilia
 Recommends:     xdg-desktop-portal-regolith-wayland-config
@@ -157,6 +155,7 @@ files for GNOME Flashback releases that still start them from autostart.
 /usr/share/applications/regolith-wayland.desktop
 /usr/share/gnome-session/sessions/regolith-wayland.session
 /usr/share/wayland-sessions/regolith-wayland.desktop
+/usr/share/xdg-terminal-exec/regolith-wayland-xdg-terminals.list
 
 %files -n regolith-session-common
 %dir /usr/lib/regolith
