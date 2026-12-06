@@ -10,6 +10,7 @@ Source0:        %{name}-%{version}.tar.gz
 BuildArch:      noarch
 %global debug_package %{nil}
 BuildRequires:  make
+BuildRequires:  systemd-rpm-macros
 
 %description
 This package contains the desktop and xsession configuration
@@ -90,6 +91,7 @@ necessary to start a Regolith sway session.
 
 %package -n regolith-session-common
 Summary:        Common files for regolith X11 session
+%{?systemd_requires}
 Requires:       cpp
 Requires:       regolith-resource-loader
 Conflicts:      regolith-session-flashback <= 0.6.4
@@ -116,6 +118,24 @@ files for GNOME Flashback releases that still start them from autostart.
 
 %install
 %make_install -f fedora/Makefile PREFIX=%{_prefix} LIBDIR=%{_libdir} SYSCONFDIR=%{_sysconfdir}
+
+%pre -n regolith-session-common
+if [ $1 -gt 1 ]; then cat /usr/lib/systemd/user-preset/80-regolith-session.preset > %{_localstatedir}/lib/rpm-state/regolith-session-user-preset.old 2>/dev/null || :; fi
+
+%post -n regolith-session-common
+%systemd_user_post gnome-keyring-daemon.socket
+if [ $1 -gt 1 ] && [ -f %{_localstatedir}/lib/rpm-state/regolith-session-user-preset.old ]; then
+    for u in gnome-keyring-daemon.socket; do
+        grep -qx "enable $u" %{_localstatedir}/lib/rpm-state/regolith-session-user-preset.old || systemctl --no-reload preset --global "$u" || :
+    done
+fi
+rm -f %{_localstatedir}/lib/rpm-state/regolith-session-user-preset.old
+
+%preun -n regolith-session-common
+%systemd_user_preun gnome-keyring-daemon.socket
+
+%triggerin -n regolith-session-common -- gnome-keyring
+if [ $1 -eq 1 ] && [ $2 -eq 1 ]; then systemctl --no-reload preset --global gnome-keyring-daemon.socket || :; fi
 
 %files -n regolith-session-flashback
 %dir /usr/lib/systemd/user/gnome-initial-setup-first-login.service.d
@@ -163,6 +183,7 @@ files for GNOME Flashback releases that still start them from autostart.
 /usr/bin/regolith-look
 /usr/lib/regolith/regolith-session-common.sh
 /usr/lib/regolith/regolith-xres-cpp
+/usr/lib/systemd/user-preset/80-regolith-session.preset
 /usr/lib/systemd/user/regolith-post-logout.service
 
 %files -n regolith-session-flashback-ext

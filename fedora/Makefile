@@ -106,6 +106,8 @@ install-regolith-session-common:
 	$(CP) usr/lib/regolith/regolith-xres-cpp "$(DESTDIR)/usr/lib/regolith/"
 	$(INSTALL) -d "$(DESTDIR)/usr/lib/systemd/user"
 	$(CP) usr/lib/systemd/user/regolith-post-logout.service "$(DESTDIR)/usr/lib/systemd/user/"
+	$(INSTALL) -d "$(DESTDIR)/usr/lib/systemd/user-preset"
+	printf '%s\n' 'enable gnome-keyring-daemon.socket' > "$(DESTDIR)/usr/lib/systemd/user-preset/80-regolith-session.preset"
 	@$(MAKE) -f fedora/Makefile post-install
 
 .PHONY: install-regolith-session-flashback-ext
@@ -122,6 +124,7 @@ post-install:
 	  glib-compile-schemas /usr/share/glib-2.0/schemas 2>/dev/null || true; \
 	  for d in /usr/share/icons/*/; do [ -f "$$d/index.theme" ] && gtk-update-icon-cache -q -f "$$d" || true; done; \
 	  command -v fc-cache >/dev/null && fc-cache -s >/dev/null 2>&1 || true; \
+	  systemctl --global preset gnome-keyring-daemon.socket || true; \
 	  update-desktop-database -q /usr/share/applications 2>/dev/null || true; \
 	fi
 
