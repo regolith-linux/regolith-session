@@ -144,6 +144,7 @@ if [ $1 -eq 1 ] && [ $2 -eq 1 ]; then systemctl --no-reload preset --global gnom
 %config(noreplace) /etc/xdg/xdg-regolith-x11
 /usr/lib/systemd/user/gnome-session@regolith-x11.target.d
 /usr/share/themes/Regolith
+%config(noreplace) /etc/X11/xinit/xinitrc.d/60-regolith-x11-ssh-agent.sh
 /usr/bin/regolith-session-x11
 /usr/bin/regolith-session-x11-launch
 /usr/lib/systemd/user/gnome-initial-setup-first-login.service.d/regolith-x11.conf
@@ -191,5 +192,5 @@ if [ $1 -eq 1 ] && [ $2 -eq 1 ]; then systemctl --no-reload preset --global gnom
 %config(noreplace) /etc/xdg/autostart/gnome-flashback-polkit.desktop
 
 %changelog
-* Sat Dec 05 2026 Joseph Moon <joemoonmeta@meta.com> - 1.3.1-1
+* Mon Dec 07 2026 Joseph Moon <joemoonmeta@meta.com> - 1.3.1-1
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)
