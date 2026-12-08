@@ -123,6 +123,7 @@ Restrictions: needs-root, isolation-container, allow-stderr, skippable
 Tests: ibus-gnome-unit
 Depends: regolith-session-flashback,
          regolith-session-sway,
+         dbus,
          ibus,
          systemd
 Restrictions: allow-stderr
