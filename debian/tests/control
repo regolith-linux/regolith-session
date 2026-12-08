@@ -283,3 +283,8 @@ Tests: bar-blocks
 Depends: regolith-session-flashback,
          i3status-rs
 Restrictions: allow-stderr, skippable, skip-not-installable
+
+Tests: x11-ssh-agent
+Depends: regolith-session-flashback,
+         python3
+Restrictions: allow-stderr
