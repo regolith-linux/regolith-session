@@ -1,0 +1,169 @@
+#!/bin/sh
+# i3 restarts in place ('i3-msg restart' keeps its process), so it exits
+# successfully only when told to: 'i3-msg exit', or an exit binding in a user
+# config. That ends the X11 session, as 'swaymsg exit' ends the Wayland one,
+# instead of systemd starting i3 again. A crash or a kill still starts i3
+# again and the session goes on.
+#
+# Logs a user in to the Regolith X11 session through PAM and logind, as a
+# display manager does, on Xorg's dummy driver. Kills i3 with SIGKILL and
+# checks that the session starts it again; then runs 'i3-msg exit' and checks
+# that the session ends and i3 is not started again.
+set -eu
+
+if [ ! -d /run/systemd/system ] ||
+   ! busctl --system status org.freedesktop.login1 >/dev/null 2>&1; then
+    echo "SKIP: needs systemd as init and systemd-logind"
+    exit 77
+fi
+
+user=regolith-autopkgtest
+login_unit=regolith-autopkgtest-login
+display=:74
+tmp=${AUTOPKGTEST_TMP:-$(mktemp -d)}
+created=no
+if ! id "$user" >/dev/null 2>&1; then
+    useradd --create-home --shell /bin/sh "$user"
+    created=yes
+fi
+uid=$(id -u "$user")
+home=$(getent passwd "$user" | cut -d: -f6)
+rt=/run/user/$uid
+fail=0
+xorg=""
+
+cleanup() {
+    systemctl stop "$login_unit" >/dev/null 2>&1 || true
+    systemctl reset-failed "$login_unit" >/dev/null 2>&1 || true
+    loginctl terminate-user "$user" >/dev/null 2>&1 || true
+    [ -z "$xorg" ] || kill "$xorg" 2>/dev/null || true
+    if [ "$created" = yes ]; then
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            pgrep -u "$uid" >/dev/null 2>&1 || break
+            sleep 1
+        done
+        userdel --remove "$user" >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup EXIT
+
+as_user() {
+    runuser -u "$user" -- env XDG_RUNTIME_DIR="$rt" DISPLAY="$display" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus" "$@"
+}
+uctl() { as_user systemctl --user "$@"; }
+i3_pid() { pgrep -u "$uid" -x i3 || true; }
+restarts() { uctl show -p NRestarts --value regolith-x11.service 2>/dev/null || echo "?"; }
+wait_for() { # wait_for <seconds> <command...>
+    n=$(($1 * 5))
+    shift
+    while [ "$n" -gt 0 ]; do
+        "$@" && return 0
+        sleep 0.2
+        n=$((n - 1))
+    done
+    return 1
+}
+check() { # check <what> <command...>
+    what=$1
+    shift
+    if "$@"; then echo "ok: $what"; else echo "FAIL: $what"; fail=1; fi
+}
+journal() {
+    echo "--- user manager journal"
+    journalctl --no-pager -q --since "$since" _UID="$uid" -o cat \
+        | grep -E 'regolith-x11|OnSuccess|OnFailure|gnome-session-shutdown|Scheduled restart' \
+        | tail -n 20 || true
+}
+
+cat > "$tmp/xorg.conf" <<'EOF'
+Section "ServerFlags"
+    Option "AutoAddDevices" "false"
+EndSection
+Section "Device"
+    Identifier "dummy"
+    Driver "dummy"
+    VideoRam 256000
+EndSection
+Section "Monitor"
+    Identifier "Monitor0"
+    HorizSync 5.0-1000.0
+    VertRefresh 5.0-200.0
+EndSection
+Section "Screen"
+    Identifier "Screen0"
+    Device "dummy"
+    Monitor "Monitor0"
+    DefaultDepth 24
+    SubSection "Display"
+        Depth 24
+        Modes "1280x800"
+    EndSubSection
+EndSection
+EOF
+Xorg "$display" -config "$tmp/xorg.conf" -ac -noreset -nolisten tcp \
+    -logfile "$tmp/xorg.log" >"$tmp/xorg.out" 2>&1 &
+xorg=$!
+if ! wait_for 20 xdpyinfo -display "$display" >/dev/null 2>&1; then
+    tail -n 20 "$tmp/xorg.log" || true
+    echo "SKIP: Xorg with the dummy driver does not start here"
+    exit 77
+fi
+
+session_up() {
+    [ "$(uctl is-active regolith-x11.service 2>/dev/null)" = active ] &&
+        [ "$(uctl is-active graphical-session.target 2>/dev/null)" = active ] &&
+        [ -n "$(i3_pid)" ]
+}
+session_gone() {
+    ! systemctl -q is-active "$login_unit" && [ -z "$(i3_pid)" ]
+}
+new_i3() { p=$(i3_pid); [ -n "$p" ] && [ "$p" != "$old" ]; }
+
+echo "=== login"
+since=$(date '+%Y-%m-%d %H:%M:%S')
+# A user manager that starts with the login may not be on its bus yet when
+# gnome-session asks it to start the session; start it first.
+systemctl start "user@$uid.service"
+if ! wait_for 30 as_user busctl --user status org.freedesktop.systemd1 >/dev/null 2>&1; then
+    echo "FAIL: the user manager is not on the user bus"
+    exit 1
+fi
+systemd-run --quiet --unit="$login_unit" \
+    -p PAMName=login -p User="$user" -p WorkingDirectory="$home" \
+    -E DISPLAY="$display" -E XDG_SESSION_TYPE=x11 -E XDG_SESSION_CLASS=user \
+    -E XDG_SESSION_DESKTOP=regolith-x11 -E LANG=C.UTF-8 \
+    /usr/bin/regolith-session-x11-launch
+if ! wait_for 90 session_up; then
+    echo "FAIL: the X11 session did not start"
+    journalctl --no-pager -q --since "$since" -u "$login_unit" | tail -n 20
+    journal
+    exit 1
+fi
+sleep 2
+
+echo "=== i3 killed with SIGKILL"
+old=$(i3_pid)
+before=$(restarts)
+since=$(date '+%Y-%m-%d %H:%M:%S')
+kill -KILL "$old"
+check "the session starts i3 again after it is killed" wait_for 20 new_i3
+check "the session goes on" wait_for 20 session_up
+after=$(restarts)
+echo "i3 $old -> $(i3_pid), regolith-x11.service NRestarts $before -> $after"
+check "systemd restarted regolith-x11.service once" [ "$after" = $((before + 1)) ]
+sleep 2
+
+echo "=== i3-msg exit"
+old=$(i3_pid)
+since=$(date '+%Y-%m-%d %H:%M:%S')
+as_user i3-msg -q exit || true
+if wait_for 30 session_gone; then
+    echo "ok: 'i3-msg exit' ends the session"
+else
+    echo "FAIL: the session is still running 30 s after 'i3-msg exit' (i3: $(i3_pid), NRestarts $(restarts))"
+    fail=1
+fi
+journal
+
+exit $fail

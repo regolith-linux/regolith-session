@@ -4,6 +4,11 @@ Description=Regolith Session for i3
 # one, otherwise end the session (see regolith-x11-failed.service)
 OnFailure=regolith-x11-failed.service
 OnFailureJobMode=replace
+# i3 exits successfully only when told to ('i3-msg exit'): its restart
+# command restarts it in place, in the same process. End the session then,
+# as the Wayland session does when sway exits.
+OnSuccess=gnome-session-shutdown.target
+OnSuccessJobMode=replace-irreversibly
 CollectMode=inactive-or-failed
 RefuseManualStart=on
 RefuseManualStop=on
@@ -44,8 +49,11 @@ EnvironmentFile=-%h/.config/regolith3/i3/env
 # Drop i3's IPC socket from the user environment, which i3 imports into it
 ExecStopPost=-systemctl --user unset-environment I3SOCK SWAYSOCK
 
-# On X11 we want to restart on-success and on-failure.
-Restart=always
+# Start i3 again when it crashes or is killed. gnome-shell's X11 unit, where
+# this comes from, restarts on success too, because gnome-shell restarts
+# itself (Alt+F2 r) by exiting; i3 doesn't, so a clean exit ends the session
+# (OnSuccess= above).
+Restart=on-failure
 # Restart without passing through the failed state, so OnFailure= only runs
 # once the start limit is hit (systemd 254 and newer)
 RestartMode=direct
