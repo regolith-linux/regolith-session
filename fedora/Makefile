@@ -61,6 +61,8 @@ install-regolith-session-flashback:
 	$(CP) usr/lib/systemd/user/org.freedesktop.IBus.session.GNOME.service.d/regolith-x11.conf "$(DESTDIR)/usr/lib/systemd/user/org.freedesktop.IBus.session.GNOME.service.d/"
 	$(INSTALL) -d "$(DESTDIR)/usr/share/xdg-terminal-exec"
 	$(CP) usr/share/xdg-terminal-exec/regolith-xdg-terminals.list "$(DESTDIR)/usr/share/xdg-terminal-exec/"
+	$(INSTALL) -d "$(DESTDIR)/etc/X11/xinit/xinitrc.d"
+	$(CP) etc/X11/xinit/xinitrc.d/60-regolith-x11-ssh-agent.sh "$(DESTDIR)/etc/X11/xinit/xinitrc.d/"
 	cat fedora/distro-default-terminal.list >> "$(DESTDIR)/usr/share/xdg-terminal-exec/regolith-xdg-terminals.list"
 	$(INSTALL) -Dm644 debian/regolith-session-flashback.gsettings-override "$(DESTDIR)/usr/share/glib-2.0/schemas/10_regolith-session-flashback.gschema.override"
 	@$(MAKE) -f fedora/Makefile post-install
