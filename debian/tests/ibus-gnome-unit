@@ -1,13 +1,18 @@
 #!/bin/sh
-# gnome-session's IBus daemon for GNOME must not start in the Regolith
-# sessions and must still start in GNOME sessions:
-# - Wayland: nothing selects an IBus engine there;
-# - X11: GNOME Flashback starts its own ibus-daemon, so a second one fails.
-# Evaluates the unit's conditions, including Regolith's drop-ins, as the
-# user manager would for each session.
+# gnome-session's IBus daemon for GNOME:
+# - must not start in the Regolith Wayland session, where nothing selects an
+#   IBus engine;
+# - must start in the Regolith X11 session, where GNOME Flashback (after
+#   3.58) relies on it, unless an IBus daemon already serves the session, as
+#   the one older GNOME Flashback releases start themselves;
+# - must start in GNOME sessions.
+# Evaluates the unit's conditions, including Regolith's drop-ins, as the user
+# manager would for each session, then runs the X11 drop-in's ExecCondition
+# on a private session bus, without and with an IBus daemon on it.
 set -eu
 
 unit=org.freedesktop.IBus.session.GNOME.service
+x11_dropin=/usr/lib/systemd/user/$unit.d/regolith-x11.conf
 tmp=${AUTOPKGTEST_TMP:-$(mktemp -d)}
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$tmp/xdg-runtime}" XDG_SESSION_CLASS=user
 mkdir -p "$XDG_RUNTIME_DIR"
@@ -19,6 +24,7 @@ if [ ! -f "/usr/lib/systemd/user/$unit" ]; then
     exit 1
 fi
 
+# 1. Unit conditions.
 for desktop in regolith-wayland regolith-x11 ubuntu gnome; do
     out=$(XDG_SESSION_DESKTOP=$desktop \
           systemd-analyze condition --user --unit="$unit" 2>&1) || true
@@ -28,8 +34,8 @@ for desktop in regolith-wayland regolith-x11 ubuntu gnome; do
         stopped=no
     fi
     case $desktop:$stopped in
-        regolith-*:yes) echo "ok: $unit does not start in $desktop" ;;
-        regolith-*:no)
+        regolith-wayland:yes) echo "ok: $unit does not start in $desktop" ;;
+        regolith-wayland:no)
             printf '%s\n' "$out"
             echo "FAIL: $unit would start in $desktop"
             fail=1 ;;
@@ -40,4 +46,59 @@ for desktop in regolith-wayland regolith-x11 ubuntu gnome; do
             fail=1 ;;
     esac
 done
+
+# 2. The X11 drop-in's ExecCondition: 0 runs the unit, 1 to 254 skip it.
+condition=$(sed -n 's/^ExecCondition=//p' "$x11_dropin")
+if [ -z "$condition" ]; then
+    echo "FAIL: no ExecCondition in $x11_dropin"
+    exit 1
+fi
+# run_condition <desktop>: print "runs" or "skipped", as the user manager would
+run_condition() {
+    if (export XDG_SESSION_DESKTOP="$1"; eval "$condition"); then
+        echo runs
+    else
+        echo skipped
+    fi
+}
+# expect <desktop> <runs|skipped> <what>
+expect() {
+    got=$(run_condition "$1")
+    if [ "$got" = "$2" ]; then
+        echo "ok: $unit $got in $1 $3"
+    else
+        echo "FAIL: $unit $got in $1 $3, expected: $2"
+        fail=1
+    fi
+}
+
+export HOME="$tmp/home"
+mkdir -p "$HOME"
+bus_info=$(dbus-daemon --session --fork --nopidfile --print-address=1 --print-pid=1)
+DBUS_SESSION_BUS_ADDRESS=$(printf '%s\n' "$bus_info" | sed -n 1p)
+bus_pid=$(printf '%s\n' "$bus_info" | sed -n 2p)
+export DBUS_SESSION_BUS_ADDRESS
+cleanup() {
+    ibus exit >/dev/null 2>&1 || true
+    kill "$bus_pid" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+expect regolith-x11 runs "without an IBus daemon"
+expect gnome runs "without an IBus daemon"
+
+ibus-daemon --daemonize --panel disable
+i=0
+until busctl --user status org.freedesktop.IBus >/dev/null 2>&1; do
+    i=$((i + 1))
+    if [ $i -ge 100 ]; then
+        echo "FAIL: ibus-daemon did not take org.freedesktop.IBus on the session bus"
+        exit 1
+    fi
+    sleep 0.1
+done
+
+expect regolith-x11 skipped "with an IBus daemon already running"
+expect gnome runs "with an IBus daemon already running"
+
 exit $fail
