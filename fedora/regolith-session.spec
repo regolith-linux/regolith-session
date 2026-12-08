@@ -122,20 +122,22 @@ files for GNOME Flashback releases that still start them from autostart.
 %pre -n regolith-session-common
 if [ $1 -gt 1 ]; then cat /usr/lib/systemd/user-preset/80-regolith-session.preset > %{_localstatedir}/lib/rpm-state/regolith-session-user-preset.old 2>/dev/null || :; fi
 
-%post -n regolith-session-common
-%systemd_user_post gnome-keyring-daemon.socket
-if [ $1 -gt 1 ] && [ -f %{_localstatedir}/lib/rpm-state/regolith-session-user-preset.old ]; then
-    for u in gnome-keyring-daemon.socket; do
-        grep -qx "enable $u" %{_localstatedir}/lib/rpm-state/regolith-session-user-preset.old || systemctl --no-reload preset --global "$u" || :
-    done
-fi
-rm -f %{_localstatedir}/lib/rpm-state/regolith-session-user-preset.old
-
 %preun -n regolith-session-common
 %systemd_user_preun gnome-keyring-daemon.socket
 
 %triggerin -n regolith-session-common -- gnome-keyring
-if [ $1 -eq 1 ] && [ $2 -eq 1 ]; then systemctl --no-reload preset --global gnome-keyring-daemon.socket || :; fi
+if [ $2 -eq 1 ]; then
+    if [ $1 -eq 1 ]; then
+        systemctl --no-reload preset --global gnome-keyring-daemon.socket || :
+    elif [ -f %{_localstatedir}/lib/rpm-state/regolith-session-user-preset.old ]; then
+        for u in gnome-keyring-daemon.socket; do
+            grep -qx "enable $u" %{_localstatedir}/lib/rpm-state/regolith-session-user-preset.old || systemctl --no-reload preset --global "$u" || :
+        done
+    fi
+fi
+
+%posttrans -n regolith-session-common
+rm -f %{_localstatedir}/lib/rpm-state/regolith-session-user-preset.old
 
 %files -n regolith-session-flashback
 %dir /usr/lib/systemd/user/gnome-initial-setup-first-login.service.d
@@ -192,5 +194,5 @@ if [ $1 -eq 1 ] && [ $2 -eq 1 ]; then systemctl --no-reload preset --global gnom
 %config(noreplace) /etc/xdg/autostart/gnome-flashback-polkit.desktop
 
 %changelog
-* Mon Dec 07 2026 Joseph Moon <joemoonmeta@meta.com> - 1.3.1-1
+* Tue Dec 08 2026 Joseph Moon <joemoonmeta@meta.com> - 1.3.1-1
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)
