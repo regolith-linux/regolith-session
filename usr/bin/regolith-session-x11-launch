@@ -25,6 +25,13 @@ case ":${XDG_CONFIG_DIRS-}:" in
     *) export XDG_CONFIG_DIRS="/etc/xdg/xdg-$SESSION_TYPE:${XDG_CONFIG_DIRS:-/etc/xdg}" ;;
 esac
 
+# GNOME's control centre installs an entry named Settings, like Regolith's
+# own. Hide GNOME's from the application lists of everything this session
+# starts (it stays installed and openable) while Regolith's would be listed.
+if data_dirs=$(/usr/bin/python3 /usr/lib/regolith/regolith-hide-gnome-settings "$SESSION_TYPE"); then
+    export XDG_DATA_DIRS="$data_dirs"
+fi
+
 if [ -f /etc/os-release ]; then
     # shellcheck disable=SC1091
     source /etc/os-release
