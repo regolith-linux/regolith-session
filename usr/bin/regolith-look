@@ -10,12 +10,20 @@ if [ "$#" -lt 1 ]; then
     echo "Usage: regolith-look <command>"
     echo "Actions: "
     echo "    refresh - Update the current session look based on Xresources values"
-    echo "    list - Display currently installed looks in the /usr/share/regolith-look directory"
+    echo "    list - Display the looks installed in /usr/share/regolith-look and in the looks directories of the administrators and the user"
     echo "    set <look> - Write a global override file in the user dir to specify the desired look"
     exit 1
 fi
 
 COMMAND=$1
+
+# The looks directories, in the order 'set' looks a name up in: the user's,
+# the administrators', the most important first, then the shipped looks
+LOOK_ROOTS=("$USER_LOOK_ROOT")
+for dir in "${SYSTEM_CONFIG_DIRS[@]}"; do
+    LOOK_ROOTS+=("$dir/looks")
+done
+LOOK_ROOTS+=("$DEFAULT_LOOK_ROOT")
 
 WM_RELOAD="i3-msg -q restart"
 
@@ -217,19 +225,24 @@ refresh() {
     apply_look
 
     # restart window manager after merging Xresources, also when the look has
-    # no loader: its resources changed all the same
-    $WM_RELOAD
-    # The open workspaces keep their names: rename those Regolith named
-    rename_open_workspaces
-    if [[ ${XDG_SESSION_TYPE-} == "wayland" ]]; then
-        sway_restyle_existing
+    # no loader: its resources changed all the same. Not when the
+    # configuration file it started with is gone.
+    if wm_config_present; then
+        $WM_RELOAD
+        # The open workspaces keep their names: rename those Regolith named
+        rename_open_workspaces
+        if [[ ${XDG_SESSION_TYPE-} == "wayland" ]]; then
+            sway_restyle_existing
+        fi
+    else
+        echo "The window manager's configuration file is gone, not reloading it until the next login" >&2
     fi
 }
 
 # Upsert Xresource key regolith.look.path and refresh session
 set_look() {
     if [ ! -d "$LOOK_PATH" ]; then
-        echo "Aborting, invalid look directory: $LOOK_PATH"
+        echo "Aborting, invalid look directory: $LOOK_PATH" >&2
         exit 1
     fi
 
@@ -244,10 +257,11 @@ set_look() {
     refresh
 }
 
-# Write regolith.look.path into the override file, creating it and its
-# directory in a home without any Regolith configuration. Fails, leaving the
-# file as it is, if it is there but is not a regular file that can be read and
-# written.
+# Write regolith.look.path into the override file, the user's Xresources,
+# creating it and its directory in a home without any Regolith configuration.
+# Fails, leaving the file as it is, if it is there but is not a regular file
+# that can be read and written. The file may be a link to the user's own
+# file: edit that file and keep the link.
 record_look() { # record_look <override file>
     local file=$1
     if [ -e "$file" ] || [ -L "$file" ]; then
@@ -255,16 +269,33 @@ record_look() { # record_look <override file>
 
         # Unset any existing values
         # remove existing declaration comments
-        sed -i '/^!regolith.look.path/d' "$file" 2>/dev/null || return 1
+        sed -i --follow-symlinks '/^!regolith\.look\.path/d' "$file" 2>/dev/null || return 1
 
-        # disable existing declaration
-        sed -i 's/^regolith.look.path/\!regolith.look.path/g' "$file" 2>/dev/null || return 1
+        # disable existing declarations
+        sed -i --follow-symlinks 's/^\([[:space:]]*regolith\.look\.path[[:space:]]*:\)/!\1/' "$file" 2>/dev/null || return 1
+
+        # The new declaration goes on a line of its own
+        if [ -n "$(tail -c 1 "$file")" ]; then
+            echo 2>/dev/null >> "$file" || return 1
+        fi
     else
         mkdir -p "${file%/*}" 2>/dev/null || return 1
     fi
 
     # add new declaration
-    echo "regolith.look.path: $LOOK_PATH" 2>/dev/null >> "$file" || return 1
+    printf 'regolith.look.path: %s\n' "$LOOK_PATH" 2>/dev/null >> "$file" || return 1
+}
+
+# Print the name of every look once, in byte order
+list_looks() {
+    local root dir
+    for root in "${LOOK_ROOTS[@]}"; do
+        for dir in "$root"/*/ "$root"/.[!.]*/ "$root"/..?*/; do
+            [ -d "$dir" ] || continue
+            dir=${dir%/}
+            printf '%s\n' "${dir##*/}"
+        done
+    done | LC_ALL=C sort -u
 }
 
 if [ "$COMMAND" == "refresh" ]; then
@@ -274,28 +305,32 @@ elif [ "$COMMAND" == "set" ]; then
     if [ -z "$LOOK_NAME" ]; then
         echo "Must specify a look to set." >&2
         exit 1
-    else
-        LOOK_PATH="$DEFAULT_LOOK_ROOT/$LOOK_NAME"
+    fi
+    case $LOOK_NAME in
+        */* | . | ..)
+            echo "Invalid look name: $LOOK_NAME" >&2
+            echo "Run 'regolith-look list' to see the installed looks." >&2
+            exit 1 ;;
+    esac
 
-        if [ -d "$LOOK_PATH" ]; then
+    # The first directory with that name, in the order of LOOK_ROOTS
+    for root in "${LOOK_ROOTS[@]}"; do
+        if [ -d "$root/$LOOK_NAME" ]; then
+            LOOK_PATH="$root/$LOOK_NAME"
             set_look
-        else
-            LOOK_PATH="$USER_LOOK_ROOT/$LOOK_NAME"
-            if [ -d "$LOOK_PATH" ]; then
-                set_look
-            else
-                echo "Unable to find look $LOOK_NAME in $DEFAULT_LOOK_ROOT or $USER_LOOK_ROOT" >&2
-                echo "Run 'regolith-look list' to see the installed looks." >&2
-                exit 1
-            fi
+            exit 0
         fi
-    fi
+    done
+
+    searched="$DEFAULT_LOOK_ROOT or $USER_LOOK_ROOT"
+    for dir in "${SYSTEM_CONFIG_DIRS[@]}"; do
+        searched+=" or $dir/looks"
+    done
+    echo "Unable to find look $LOOK_NAME in $searched" >&2
+    echo "Run 'regolith-look list' to see the installed looks." >&2
+    exit 1
 elif [ "$COMMAND" == "list" ]; then
-    if [ -d "$USER_LOOK_ROOT" ]; then
-        find {"$DEFAULT_LOOK_ROOT","$USER_LOOK_ROOT"} -maxdepth 1 -mindepth 1 -type d -printf '%f\n' | sort
-    else
-        find "$DEFAULT_LOOK_ROOT" -maxdepth 1 -mindepth 1 -type d -printf '%f\n' | sort
-    fi
+    list_looks
 else
     echo "Unrecognized command: $COMMAND"
     exit 1
