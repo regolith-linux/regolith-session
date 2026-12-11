@@ -23,6 +23,7 @@ parity_version=0.40
 block_for() {
     case "$1" in
         i3xrocks-battery) echo battery ;;
+        i3xrocks-brightness) echo backlight ;;
         i3xrocks-cpu-usage) echo cpu ;;
         i3xrocks-disk-capacity) echo disk_space ;;
         i3xrocks-keyboard-layout) echo keyboard_layout ;;
