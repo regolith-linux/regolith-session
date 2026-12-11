@@ -17,8 +17,6 @@ fi
 
 COMMAND=$1
 
-WM_RELOAD="i3-msg -q restart"
-
 # sway's reload applies default_border, default_floating_border and the gaps
 # only to windows and workspaces created afterwards, while i3's restart applies
 # them to the open ones too. Give the open windows and workspaces what a new
@@ -53,6 +51,33 @@ wm_msg() {
     else
         i3-msg "$@"
     fi
+}
+
+# wm_reload: restart i3, or reload sway. swaymsg waits 3 seconds for an
+# answer, and sway answers a reload only once it has read the whole config,
+# which takes longer on a slow or busy machine. swaymsg then exits 1 with
+# "Unable to receive IPC response", but sway finishes the reload and answers
+# the next request after it, so wait for that answer instead of failing. A
+# config error is not retried: swaymsg exits 2 and prints it.
+wm_reload() {
+    local out rc=0 i
+    if [[ ${XDG_SESSION_TYPE-} != "wayland" ]]; then
+        i3-msg -q restart
+        return
+    fi
+    out=$(swaymsg reload 2>&1) || rc=$?
+    if [ "$rc" -ne 1 ]; then
+        [ -z "$out" ] || printf '%s\n' "$out"
+        return "$rc"
+    fi
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        if swaymsg -t get_version >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    printf '%s\n' "$out" >&2
+    return 1
 }
 
 # wm_quoted_name <name>: print the name in double quotes, as an argument of a
@@ -202,7 +227,6 @@ rename_open_workspaces() {
 
 refresh() {
     if [[ ${XDG_SESSION_TYPE-} == "wayland" ]]; then
-        WM_RELOAD="swaymsg reload"
         workspace_names OLD_WORKSPACE_NAMES # before the resources change
         reload_sway_resources
         swaymsg -t send_tick '{"status": "reload_pending"}'
@@ -218,7 +242,7 @@ refresh() {
 
     # restart window manager after merging Xresources, also when the look has
     # no loader: its resources changed all the same
-    $WM_RELOAD
+    wm_reload
     # The open workspaces keep their names: rename those Regolith named
     rename_open_workspaces
     if [[ ${XDG_SESSION_TYPE-} == "wayland" ]]; then
