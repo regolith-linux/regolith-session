@@ -137,6 +137,7 @@ Restrictions: needs-root, isolation-container, allow-stderr, skippable
 Tests: ibus-gnome-unit
 Depends: regolith-session-flashback,
          regolith-session-sway,
+         dbus,
          ibus,
          systemd
 Restrictions: allow-stderr
@@ -305,3 +306,8 @@ Tests: bar-blocks
 Depends: regolith-session-flashback,
          i3status-rs
 Restrictions: allow-stderr, skippable, skip-not-installable
+
+Tests: x11-ssh-agent
+Depends: regolith-session-flashback,
+         python3
+Restrictions: allow-stderr
