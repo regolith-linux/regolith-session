@@ -24,6 +24,7 @@ Requires:       (dbus and dbus-tools)
 Requires:       glib2
 Requires:       gnome-flashback
 Requires:       gnome-session
+Requires:       jq
 Requires:       mutter-common
 Requires:       regolith-default-settings
 Requires:       regolith-i3-root-config
@@ -66,6 +67,7 @@ Requires:       (dbus and dbus-tools)
 Requires:       glib2
 Requires:       gnome-session
 Requires:       gnome-settings-daemon
+Requires:       jq
 Requires:       regolith-displayd
 Requires:       regolith-inputd
 Requires:       regolith-look-default
@@ -194,5 +196,5 @@ rm -f %{_localstatedir}/lib/rpm-state/regolith-session-user-preset.old
 %config(noreplace) /etc/xdg/autostart/gnome-flashback-polkit.desktop
 
 %changelog
-* Tue Dec 08 2026 Joseph Moon <joemoonmeta@meta.com> - 1.3.1-1
+* Thu Dec 10 2026 Joseph Moon <joemoonmeta@meta.com> - 1.3.1-1
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)
