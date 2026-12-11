@@ -1,3 +1,28 @@
+regolith-session (1.3.2-1) noble; urgency=medium
+
+  [ Carlos Fernandez Sanz ]
+  * fix(debian): recommend foot and xwayland in regolith-session-sway (#115)
+  * fix(debian): recommend gnome-terminal in regolith-session-flashback (#115)
+  * fix: keep the sway session running when trawld restarts (#117)
+  * fix: start i3 after gsd-xsettings so the X11 bar and title bars match the display scale (#118)
+  * fix: register with gnome-session through gdbus, not dbus-send (#122)
+  * fix: merge the system X resources on every distro layout (#127)
+  * fix(tests): ask package questions through dpkg or rpm, whichever installed the session (#131)
+  * fix(debian): declare the packages regolith-session-common runs (#125)
+  * fix: set the session type when the session starts from a text console (#123)
+  * fix: don't start a second IBus daemon in the X11 session (#124)
+  * fix: end the X11 session when i3 exits, as the Wayland session does (#133)
+  * fix: let workspace names without their number work, and rename open workspaces on regolith-look refresh (#119)
+
+  [ Joseph Moon ]
+  * fix(session): prefer GNOME Terminal in the X11 session's terminal list (#128)
+
+  [ rego-port-bot ]
+  * fix(look): apply the look in use once whenever it changes (#121)
+  * fix: recommend the X11 brightness blocklet, as the Wayland bar now shows brightness (#137)
+
+ -- Regolith Linux <regolith.linux@gmail.com>  Thu, 10 Dec 2026 18:36:12 -0800
+
 regolith-session (1.3.1-1) noble; urgency=medium
 
   [ Ken Gilmer ]
