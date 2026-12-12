@@ -14,7 +14,9 @@
 # The source, revision and folder of each fetched look are recorded outside
 # the looks folder, so that a folder placed there by hand is never taken for
 # a fetched one. install, update and remove take a lock there and run one at
-# a time.
+# a time. Before install or update puts a checked revision in place, it shows
+# where it comes from, its commit and its files, and asks on the terminal,
+# unless given --yes.
 INSTALLED_LOOK_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/regolith/looks"
 
 # Resources the window manager runs as commands, and the look loader
@@ -1116,10 +1118,89 @@ unset_look_in_use() {
     done
 }
 
+# Options of install and update: -y or --yes installs without asking.
+# LOOK_ARGS gets the other arguments; '--' ends the options.
+ASSUME_YES=""
+LOOK_ARGS=()
+parse_look_options() {
+    LOOK_ARGS=()
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -y | --yes) ASSUME_YES=1 ;;
+            --) shift; LOOK_ARGS+=("$@"); break ;;
+            -?*) echo "regolith-look: unknown option $1" >&2; exit 1 ;;
+            *) LOOK_ARGS+=("$1") ;;
+        esac
+        shift
+    done
+}
+
+# show_fetched_look <source> <revision> [<installed revision>]: describe the
+# checked revision on stderr: where it comes from, its commit, and its files
+# (or, for an update, also the files changed since the installed revision).
+# Control characters from the repository are dropped, so that a commit
+# message or file name cannot rewrite what the terminal shows.
+show_fetched_look() {
+    describe_fetched_look "$@" | LC_ALL=C tr -d '\000-\010\013-\037\177' >&2
+}
+
+describe_fetched_look() {
+    local git=(git --git-dir="$WORK_DIR/git") count size
+    echo "Source:   $1"
+    "${git[@]}" log -1 --no-show-signature --date=short \
+        --format='Revision: %H%nCommit:   %ad, %an: %s' "$2"
+    if [ -n "${3-}" ]; then
+        echo "Replaces: $3"
+        if "${git[@]}" cat-file -e "$3^{commit}" 2>/dev/null; then
+            echo "Changes:"
+            "${git[@]}" diff --no-color --no-ext-diff --no-textconv --stat=72 "$3" "$2" -- | sed 's/^/  /'
+        else
+            echo "  The installed revision is no longer in the repository's history."
+        fi
+    fi
+    count=$(tr -cd '\0' <"$WORK_DIR/tree" | wc -c)
+    "${git[@]}" ls-tree -r -l --full-tree "$2" >"$WORK_DIR/sizes"
+    size=$(awk '{ s += $4 } END { print s + 0 }' "$WORK_DIR/sizes")
+    echo "Files:    $count, $(((size + 1023) / 1024)) KiB"
+    awk -F '\t' 'NR <= 30 { split($1, f, " "); printf "  %8s  %s\n", f[4], $2 }' "$WORK_DIR/sizes"
+    if [ "$count" -gt 30 ]; then
+        echo "  ... and $((count - 30)) more"
+    fi
+    echo "Checked:  no executable files, links or submodules; no commands, loaders or"
+    echo "          included files from outside the look and $DEFAULT_LOOK_ROOT."
+}
+
+# confirm_look <question>: ask on the terminal, unless --yes was given.
+# Without a terminal on stdin, and without --yes, refuse.
+confirm_look() {
+    local answer
+    if [ -n "$ASSUME_YES" ]; then
+        return 0
+    fi
+    if [ ! -t 0 ]; then
+        look_error "not a terminal, so not asking: run again with --yes to accept this revision"
+        return 1
+    fi
+    printf '%s [y/N] ' "$1" >&2
+    read -r answer || answer=""
+    case "$answer" in
+        [yY] | [yY][eE][sS]) return 0 ;;
+    esac
+    look_error "not accepted, nothing changed"
+    return 1
+}
+
 # install <source> [<name>]: fetch a look. Changes neither the look in use
 # nor the session.
 install_look() {
-    local source=${1-} name dir
+    local source name dir
+    parse_look_options "$@"
+    set -- "${LOOK_ARGS[@]}"
+    source=${1-}
+    if [ "$#" -gt 2 ]; then
+        echo "regolith-look: install takes a repository and an optional name" >&2
+        exit 1
+    fi
     if [ -z "$source" ]; then
         echo "Must specify a git repository to install a look from." >&2
         exit 1
@@ -1151,6 +1232,8 @@ install_look() {
     # The look's files can name its folder, so check it in place
     place_look "$name"
     check_look_resources "$dir"
+    show_fetched_look "$source" "$FETCHED_REVISION"
+    confirm_look "Install this look as $name?" || exit 1
     commit_look "$name" "$source" "$FETCHED_REVISION"
     echo "$name"
 }
@@ -1168,6 +1251,8 @@ update_look() {
         extract_look "$FETCHED_REVISION" "$WORK_DIR/look"
         place_look "$name"
         check_look_resources "$dir"
+        show_fetched_look "$source" "$FETCHED_REVISION" "$revision"
+        confirm_look "Update $name to this revision?" || exit 1
         commit_look "$name" "$source" "$FETCHED_REVISION"
     fi
     echo "$name $FETCHED_REVISION"
@@ -1181,6 +1266,12 @@ update_look() {
 update_looks() {
     local name revision status failed=0 interrupted="" in_use=""
     local -a names=()
+    parse_look_options "$@"
+    set -- "${LOOK_ARGS[@]}"
+    if [ "$#" -gt 1 ]; then
+        echo "regolith-look: update takes at most one look" >&2
+        exit 1
+    fi
     lock_looks
     if [ "$#" -ge 1 ]; then
         if ! is_fetched_look "$1"; then
