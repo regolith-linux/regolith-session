@@ -118,6 +118,41 @@ expect gnome-session@regolith-x11.target Requires gnome-session-x11-services-rea
 expect gnome-session@regolith-x11.target Wants gnome-flashback-polkit.service
 expect gnome-session@regolith-x11.target Wants gnome-flashback-idle-monitor.service
 
+# Both sessions start these services where installed. The whole services
+# target also starts unrelated services such as gnome-software.
+x11=gnome-session@regolith-x11.target
+wayland=gnome-session@regolith-wayland.target
+for session in "$x11" "$wayland"; do
+    for unit in oo7-daemon.service gcr-ssh-agent.socket localsearch-3.service \
+                user-dirs-update-gtk.service; do
+        expect "$session" Wants "$unit"
+    done
+done
+for directive in Wants Requires Requisite BindsTo; do
+    case " $(deps "$x11" "$directive") " in
+        *" gnome-session-services.target "*)
+            echo "FAIL: $x11 has $directive=gnome-session-services.target"
+            fail=1 ;;
+        *) echo "ok: $x11 has no $directive=gnome-session-services.target" ;;
+    esac
+done
+
+# The basic services target would bring gsd-power and gsd-media-keys into
+# sway. There, gsd-media-keys takes logind's suspend-key inhibitor without
+# being able to grab the key, so the sleep key stops working.
+for unit in gnome-session-services.target gnome-session-basic-services.target \
+            org.gnome.SettingsDaemon.Power.target \
+            org.gnome.SettingsDaemon.MediaKeys.target; do
+    for directive in Wants Requires Requisite BindsTo; do
+        case " $(deps $wayland $directive) " in
+            *" $unit "*)
+                echo "FAIL: $wayland has $directive=$unit"
+                fail=1 ;;
+            *) echo "ok: $wayland has no $directive=$unit" ;;
+        esac
+    done
+done
+
 # gnome-session 48 and 49 start gnome-session-x11@regolith-x11.target and
 # then block opening gnome-session-leader-fifo until
 # gnome-session-monitor.service opens the other end. Only gnome-session.target
