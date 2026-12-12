@@ -105,6 +105,32 @@ import_environment_d() {
     done < <("$generator")
 }
 
+# Whether a login has to run as a standalone session (see
+# regolith-session-standalone): when asked to with --standalone, or when
+# another graphical session of the user is running. That session holds the
+# user's service manager (graphical-session.target is active there) or,
+# without one, runs gnome-session on the user's bus. gnome-session would
+# refuse to start a second session, after pointing the running session's
+# environment at the new display.
+standalone_session_wanted() { # standalone_session_wanted <launcher arguments>
+    local arg bus
+    for arg in "$@"; do
+        [ "$arg" != --standalone ] || return 0
+    done
+    if timeout 5 systemctl --user --quiet is-active graphical-session.target 2>/dev/null; then
+        return 0
+    fi
+    bus=${DBUS_SESSION_BUS_ADDRESS-}
+    if [ -z "$bus" ] && [ -S "${XDG_RUNTIME_DIR-}/bus" ]; then
+        bus=unix:path=$XDG_RUNTIME_DIR/bus
+    fi
+    [ -n "$bus" ] || return 1
+    dbus-send --bus="$bus" --print-reply=literal --reply-timeout=2000 \
+        --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+        org.freedesktop.DBus.NameHasOwner string:org.gnome.SessionManager 2>/dev/null \
+        | grep -qw true
+}
+
 # Drop the IPC socket variables of an earlier session. The sway session puts
 # SWAYSOCK and I3SOCK into the systemd user environment, and the user manager
 # outlives a logout while the user has another session (ssh, lingering, a
@@ -112,9 +138,13 @@ import_environment_d() {
 # them. i3 takes I3SOCK as the path for its own IPC socket, so it would listen
 # on the dead sway socket's path, and a stale SWAYSOCK makes tools believe
 # they run under sway. The window managers set the variables they need.
+# A standalone session (see regolith-session-standalone) leaves the user
+# manager alone: its environment belongs to the session that runs there.
 clear_wm_sockets() {
     unset I3SOCK SWAYSOCK
-    systemctl --user unset-environment I3SOCK SWAYSOCK 2>/dev/null || :
+    if [ "${REGOLITH_SESSION_MODE-}" != standalone ]; then
+        systemctl --user unset-environment I3SOCK SWAYSOCK 2>/dev/null || :
+    fi
 }
 
 # Determine where the default i3 and sway config files are
@@ -205,9 +235,17 @@ xres_i3_cleanup() {
     xrdb -query | { grep wm.workspace. || true; } | sed "s/\"/'/g" | xrdb -nocpp -merge
 }
 
+# The same user can run two sessions at once, so use a file of this call's
+# own rather than one fixed name in the runtime directory.
 trawl_sway_cleanup() {
-    trawldb --query wm.workspace.|sed "s/\"/'/g" > $XDG_RUNTIME_DIR/trawl_sway_cleanup.tmp
-    trawldb --nocpp --merge $XDG_RUNTIME_DIR/trawl_sway_cleanup.tmp
+    local tmp
+    tmp=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/trawl_sway_cleanup.XXXXXX")
+    if ! { trawldb --query wm.workspace.|sed "s/\"/'/g" > "$tmp" \
+           && trawldb --nocpp --merge "$tmp"; }; then
+        rm -f "$tmp"
+        return 1
+    fi
+    rm -f "$tmp"
 }
 
 # Workspace names
@@ -282,13 +320,20 @@ xres_number_workspace_names() {
     fi
 }
 
-# Give every workspace name the number of its workspace, in trawl
+# Give every workspace name the number of its workspace, in trawl. Like
+# trawl_sway_cleanup, use a file of this call's own: a second session of the
+# same user shares the runtime directory.
 trawl_number_workspace_names() {
-    local lines
+    local lines tmp
     lines=$(trawldb --query wm.workspace. | numbered_workspace_name_lines)
     if [ -n "$lines" ]; then
-        printf '%s\n' "$lines" > "$XDG_RUNTIME_DIR/trawl_workspace_names.tmp"
-        trawldb --nocpp --merge "$XDG_RUNTIME_DIR/trawl_workspace_names.tmp"
+        tmp=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/trawl_workspace_names.XXXXXX")
+        if ! { printf '%s\n' "$lines" > "$tmp" \
+               && trawldb --nocpp --merge "$tmp"; }; then
+            rm -f "$tmp"
+            return 1
+        fi
+        rm -f "$tmp"
     fi
 }
 
@@ -672,18 +717,39 @@ apply_xres_font_settings() {
     fi
 }
 
+# Like trawl_sway_cleanup, use a file of this call's own: a second session of
+# the same user shares the runtime directory.
 apply_trawl_font_settings() {
-    local derived="$XDG_RUNTIME_DIR/trawl_font_settings.tmp"
+    local derived
     if ! font_settings_chosen trawlcat; then
         rm -f "$FONT_STYLESHEET_FILE"
         return 0
     fi
+    derived=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/trawl_font_settings.XXXXXX") || return 1
     trawldb --query | derive_font_resources > "$derived" \
         || echo "Could not apply the font settings" >&2
     if [ -s "$derived" ]; then
         trawldb --nocpp --merge "$derived"
     fi
     rm -f "$derived"
+}
+
+# Print the resources that point the logout, reboot and power-off keys of a
+# standalone session at regolith-session-quit: gnome-session-quit can't end
+# a session that gnome-session doesn't run. Values set to anything else than
+# gnome-session-quit are kept.
+standalone_session_resources() { # standalone_session_resources <getter>
+    local key action value
+    [ "${REGOLITH_SESSION_MODE-}" = standalone ] || return 0
+    for key in logout:logout reboot:reboot shutdown:power-off; do
+        action=${key#*:}
+        key=wm.program.${key%%:*}
+        value=$("$1" "$key" "" 2>/dev/null) || value=""
+        case "$value" in
+            "" | gnome-session-quit* | /usr/bin/gnome-session-quit*)
+                echo "$key: /usr/lib/regolith/regolith-session-quit $action" ;;
+        esac
+    done
 }
 
 # Load the X resources as the login does: ~/.Xdefaults and ~/.Xresources
@@ -695,11 +761,15 @@ load_i3_resources() {
     xres_i3_cleanup    # Single-quote workspace names for i3
     xres_number_workspace_names # Workspace names start with their number
     apply_user_xft_dpi # Xft.dpi from the files above, through gsd-xsettings
+    if [ "${REGOLITH_SESSION_MODE-}" = standalone ]; then
+        standalone_session_resources xrescat | xrdb -nocpp -merge
+    fi
 }
 
 # Load the trawl resources as the login does: ~/.Xdefaults and ~/.Xresources
 # first, then the Regolith Xresources and the look, which win over them
 load_sway_resources() {
+    local tmp
     load_standard_trawlres
     load_regolith_trawlres
     # workaround to prevent always loading the default look
@@ -707,6 +777,14 @@ load_sway_resources() {
     apply_trawl_font_settings
     trawl_sway_cleanup
     trawl_number_workspace_names
+    if [ "${REGOLITH_SESSION_MODE-}" = standalone ]; then
+        tmp=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/trawl_standalone.XXXXXX")
+        standalone_session_resources trawlcat > "$tmp"
+        if [ -s "$tmp" ]; then
+            trawldb --nocpp --merge "$tmp" || { rm -f "$tmp"; return 1; }
+        fi
+        rm -f "$tmp"
+    fi
 }
 
 # Forward the chosen fonts to the desktop settings. The look's loader does
