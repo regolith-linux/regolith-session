@@ -1,0 +1,64 @@
+#!/bin/sh
+# The xinitrc.d hook that Fedora-style Xsession scripts source before they
+# pick an SSH agent: in the Regolith X11 session, with no agent set yet, it
+# starts gcr-ssh-agent.socket and points SSH_AUTH_SOCK at it. It leaves an
+# agent that is already set and other sessions alone, and sets nothing if
+# gcr's socket can't be started. systemctl is a stub that records its
+# arguments and, if asked to, creates the socket the real unit would listen on.
+set -eu
+
+hook=/etc/X11/xinit/xinitrc.d/60-regolith-x11-ssh-agent.sh
+tmp=${AUTOPKGTEST_TMP:-$(mktemp -d)}
+mkdir -p "$tmp/bin"
+fail=0
+
+cat > "$tmp/bin/systemctl" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$STUB_LOG"
+[ "$STUB_MODE" = listen ] || exit 5
+mkdir -p "$XDG_RUNTIME_DIR/gcr"
+python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' \
+    "$XDG_RUNTIME_DIR/gcr/ssh"
+EOF
+chmod +x "$tmp/bin/systemctl"
+
+# run <case> <stub mode> <XDG_SESSION_DESKTOP> <SSH_AUTH_SOCK before>:
+# sources the hook in a clean shell, prints SSH_AUTH_SOCK after it.
+run() {
+    rm -rf "$tmp/run" "$tmp/log"
+    mkdir -p "$tmp/run"
+    : > "$tmp/log"
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    env -i PATH="$tmp/bin:/usr/bin:/bin" STUB_LOG="$tmp/log" STUB_MODE="$2" \
+        XDG_RUNTIME_DIR="$tmp/run" XDG_SESSION_DESKTOP="$3" \
+        ${4:+SSH_AUTH_SOCK="$4"} \
+        sh -c '. "$1"; echo "${SSH_AUTH_SOCK-}"' sh "$hook"
+}
+
+check() { # check <case> <got> <want> <want systemctl call: yes|no>
+    called=no
+    grep -qx -- '--user start gcr-ssh-agent.socket' "$tmp/log" && called=yes
+    if [ "$2" = "$3" ] && [ "$called" = "$4" ]; then
+        echo "ok: $1"
+    else
+        echo "FAIL: $1: SSH_AUTH_SOCK='$2' (want '$3'), systemctl called: $called (want $4)"
+        fail=1
+    fi
+}
+
+got=$(run 1 listen regolith-x11 "")
+check "Regolith X11, no agent: uses gcr's socket" "$got" "$tmp/run/gcr/ssh" yes
+
+got=$(run 2 listen regolith-x11 /run/user/agent.sock)
+check "Regolith X11, agent already set: kept" "$got" /run/user/agent.sock no
+
+got=$(run 3 listen gnome "")
+check "GNOME session: left alone" "$got" "" no
+
+got=$(run 4 listen regolith-wayland "")
+check "Regolith Wayland session: left alone" "$got" "" no
+
+got=$(run 5 fail regolith-x11 "")
+check "gcr's socket can't start: nothing set, Xsession's ssh-agent takes over" "$got" "" yes
+
+exit $fail

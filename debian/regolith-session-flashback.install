@@ -14,3 +14,4 @@ usr/lib/systemd/user/gnome-initial-setup-first-login.service.d/regolith-x11.conf
 usr/lib/systemd/user/gnome-initial-setup-upgrade-login.service.d/regolith-x11.conf
 usr/lib/systemd/user/org.freedesktop.IBus.session.GNOME.service.d/regolith-x11.conf
 usr/share/xdg-terminal-exec/regolith-xdg-terminals.list
+etc/X11/xinit/xinitrc.d/60-regolith-x11-ssh-agent.sh
