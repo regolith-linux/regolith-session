@@ -1,9 +1,10 @@
 #!/bin/sh
 # regolith-look install fetches a look from a git repository into the user's
-# looks folder, and refuses a look that would run a program or read a file
-# from outside its folder, leaving the folder as it was. list --installed
-# shows the fetched looks, update moves one to its repository's newest
-# commit, and remove takes it away again. A look names its own files with
+# looks folder, and refuses a look that would run a program (including
+# through the i3xrocks click actions and kanshi.path) or read a file from
+# outside its folder, leaving the folder as it was. list --installed shows
+# the fetched looks, update moves one to its repository's newest commit,
+# and remove takes it away again. A look names its own files with
 # REGOLITH_LOOK_DIR. Values the window manager configuration puts into its
 # include lines, key bindings, shell commands and commands must not change
 # what it does, a look may send the Wayland session's second reading only to
@@ -57,7 +58,12 @@ else
 fi
 
 for root in 'wm.program.terminal: true' '*terminal: true' '#include "/etc/passwd"' \
-            'regolith.look.loader: REGOLITH_LOOK_DIR/loader.sh'; do
+            'regolith.look.loader: REGOLITH_LOOK_DIR/loader.sh' \
+            'i3xrocks.action.time: touch /tmp/look-install-click' \
+            'i3xrocks.keyboard_layout.left_click_action: touch /tmp/look-install-click' \
+            '*action.memory: touch /tmp/look-install-click' \
+            'i3xrocks*scroll_up_action: touch /tmp/look-install-click' \
+            'kanshi.path: REGOLITH_LOOK_DIR/kanshi'; do
     rm -rf "$tmp/evil"
     repo evil "$root"
     if regolith-look install --yes "file://$tmp/evil" >"$tmp/out" 2>"$tmp/err"; then

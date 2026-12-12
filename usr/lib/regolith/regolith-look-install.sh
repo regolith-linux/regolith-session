@@ -9,7 +9,8 @@
 # colour scheme can: it holds only folders and ordinary, non-executable files,
 # and the resources the session reads from it, once preprocessed, pull in no
 # file from outside its folder and DEFAULT_LOOK_ROOT, set no resource the
-# window manager runs as a command, name no loader but a shipped one, and
+# window manager or another Regolith program runs as a command, name no
+# loader but a shipped one, and
 # send the Wayland session to no look outside its folder and DEFAULT_LOOK_ROOT.
 # The source, revision and folder of each fetched look are recorded outside
 # the looks folder, so that a folder placed there by hand is never taken for
@@ -23,6 +24,40 @@ INSTALLED_LOOK_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/regolith/looks"
 WM_STATUS_COMMAND_RESOURCE="wm.bar.status_command"
 WM_PROGRAM_RESOURCE_PREFIX="wm.program."
 LOOK_LOADER_RESOURCE="regolith.look.loader"
+
+# Resources that other Regolith programs run as commands. The i3xrocks
+# blocklets run their click actions, i3xrocks.action.* and
+# i3xrocks.keyboard_layout.*_action, with i3-msg exec or eval.
+# regolith-displayd starts kanshi with the configuration in the folder that
+# kanshi.path names, and a kanshi configuration can exec commands. A tight
+# entry is matched by these patterns (see program_command_resource); a loose
+# one against the names the blocklets read, listed here.
+PROGRAM_COMMAND_RESOURCES="i3xrocks.action.battery i3xrocks.action.cpu-usage
+i3xrocks.action.disk-capacity i3xrocks.action.media-player.left
+i3xrocks.action.media-player.middle i3xrocks.action.media-player.right
+i3xrocks.action.media-player.scroll_down i3xrocks.action.media-player.scroll_up
+i3xrocks.action.memory i3xrocks.action.mic.left i3xrocks.action.mic.middle
+i3xrocks.action.mic.right i3xrocks.action.mic.scrolldn i3xrocks.action.mic.scrollup
+i3xrocks.action.rofication i3xrocks.action.time i3xrocks.action.updates
+i3xrocks.action.volume.left i3xrocks.action.volume.middle i3xrocks.action.volume.right
+i3xrocks.action.volume.scrolldn i3xrocks.action.volume.scrollup
+i3xrocks.action.weather i3xrocks.action.wifi
+i3xrocks.keyboard_layout.left_click_action i3xrocks.keyboard_layout.middle_click_action
+i3xrocks.keyboard_layout.right_click_action i3xrocks.keyboard_layout.scroll_down_action
+i3xrocks.keyboard_layout.scroll_up_action kanshi.path"
+
+# program_command_resource <canonical name>: whether another Regolith
+# program runs the resource as a command; sets REPLY to which one, for
+# messages
+program_command_resource() {
+    case "$1" in
+        i3xrocks.action.* | i3xrocks.*action)
+            REPLY="an i3xrocks blocklet runs it as a command when clicked" ;;
+        kanshi.path)
+            REPLY="regolith-displayd runs kanshi with the configuration it names, which can run commands" ;;
+        *) return 1 ;;
+    esac
+}
 
 # xrdb defines these for the preprocessor in the X11 session, with values
 # from the display, as well as macros named after the display's host, vendor,
@@ -739,9 +774,24 @@ check_look_resource_entries() {
             refused=1
             continue
         fi
+        if program_command_resource "$name"; then
+            look_error "resource $spec: $REPLY"
+            refused=1
+            continue
+        fi
         regex=""
         if xrm_wildcard "$name"; then
             xrm_name_regex "$name" && regex=$REPLY
+        fi
+        if [ -n "$regex" ]; then
+            for resource in $PROGRAM_COMMAND_RESOURCES; do
+                if [[ "$resource" =~ $regex ]]; then
+                    program_command_resource "$resource"
+                    look_error "resource $spec: matches $resource: $REPLY"
+                    refused=1
+                    continue 2
+                fi
+            done
         fi
         if [ "$name" == "$LOOK_LOADER_RESOURCE" ] \
            || { [ -n "$regex" ] && [[ "$LOOK_LOADER_RESOURCE" =~ $regex ]]; }; then
