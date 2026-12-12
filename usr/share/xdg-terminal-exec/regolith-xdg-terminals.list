@@ -1,11 +1,9 @@
-# Terminals for the Regolith X11 session (XDG_CURRENT_DESKTOP=Regolith:...),
-# read by xdg-terminal-exec before the GNOME list. foot runs only under
-# Wayland, so never pick it here.
+# Terminals for the Regolith X11 session (XDG_CURRENT_DESKTOP=Regolith:...).
+# xdg-terminal-exec reads this list before the distribution's lists, such
+# as gnome-xdg-terminals.list, so it names no terminal: the distribution's
+# default terminal is the session's terminal.
+# foot runs only under Wayland: when no list names an installed terminal,
+# never fall back to it here.
 -foot.desktop
 -footclient.desktop
 -foot-server.desktop
-# Prefer GNOME Terminal, the terminal regolith-ftue sets up a profile for
-# and the one x-terminal-emulator resolves to on Ubuntu. Without a GNOME
-# list (Fedora ships none), xdg-terminal-exec would take the first
-# TerminalEmulator entry in directory order, e.g. rxvt-unicode.
-org.gnome.Terminal.desktop
