@@ -306,6 +306,11 @@ Depends: regolith-session-flashback,
          i3status-rs
 Restrictions: allow-stderr, skippable, skip-not-installable
 
+Tests: x11-ssh-agent
+Depends: regolith-session-flashback,
+         python3
+Restrictions: allow-stderr
+
 Tests: night-light
 Depends: regolith-session-sway,
          gnome-settings-daemon,
