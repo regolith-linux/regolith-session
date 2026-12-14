@@ -106,6 +106,8 @@ install-regolith-session-common:
 	$(CP) usr/bin/regolith-look "$(DESTDIR)/usr/bin/"
 	$(INSTALL) -d "$(DESTDIR)/usr/lib/regolith"
 	$(CP) usr/lib/regolith/regolith-xres-cpp "$(DESTDIR)/usr/lib/regolith/"
+	$(INSTALL) -d "$(DESTDIR)/usr/lib/regolith"
+	$(CP) usr/lib/regolith/regolith-look-font "$(DESTDIR)/usr/lib/regolith/"
 	$(INSTALL) -d "$(DESTDIR)/usr/lib/systemd/user"
 	$(CP) usr/lib/systemd/user/regolith-post-logout.service "$(DESTDIR)/usr/lib/systemd/user/"
 	$(INSTALL) -d "$(DESTDIR)/usr/lib/systemd/user-preset"

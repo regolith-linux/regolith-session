@@ -95,6 +95,10 @@ necessary to start a Regolith sway session.
 Summary:        Common files for regolith X11 session
 %{?systemd_requires}
 Requires:       cpp
+Requires:       fontconfig
+Requires:       pango
+Requires:       python3
+Requires:       python3-gobject
 Requires:       regolith-resource-loader
 Conflicts:      regolith-session-flashback <= 0.6.4
 Conflicts:      regolith-session-flashback < 1.2.0~
@@ -186,6 +190,7 @@ rm -f %{_localstatedir}/lib/rpm-state/regolith-session-user-preset.old
 %dir /usr/lib/regolith
 /usr/bin/regolith-diagnostic
 /usr/bin/regolith-look
+/usr/lib/regolith/regolith-look-font
 /usr/lib/regolith/regolith-session-common.sh
 /usr/lib/regolith/regolith-xres-cpp
 /usr/lib/systemd/user-preset/80-regolith-session.preset
@@ -196,5 +201,5 @@ rm -f %{_localstatedir}/lib/rpm-state/regolith-session-user-preset.old
 %config(noreplace) /etc/xdg/autostart/gnome-flashback-polkit.desktop
 
 %changelog
-* Thu Dec 10 2026 Joseph Moon <joemoonmeta@meta.com> - 1.3.1-1
+* Mon Dec 14 2026 Joseph Moon <joemoonmeta@meta.com> - 1.3.1-1
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)
