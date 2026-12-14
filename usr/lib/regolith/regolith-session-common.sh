@@ -121,13 +121,13 @@ clear_wm_sockets() {
 # of the databases the user's other desktops use, so settings written in
 # Regolith don't show up in plain GNOME. Unchanged keys still read through.
 # (dconf database names allow only letters, digits and underscores.)
-REGOLITH_DCONF_DB="regolith_session"
+REGOLITH_DCONF_DB="regolith"
 REGOLITH_DCONF_PROFILE_HEADER="# Desktop settings of the Regolith sessions, written by regolith-session"
 REGOLITH_DCONF_PLAIN_PREFIX="# DCONF_PROFILE without Regolith: "
 
 # Next to dconf's own runtime profile, so Flatpak apps with dconf access see it
 regolith_dconf_profile_file() {
-    echo "${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/dconf/regolith-session-profile"
+    echo "${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/dconf/regolith-profile"
 }
 
 # is_regolith_dconf_profile <DCONF_PROFILE>: whether it names Regolith's profile
