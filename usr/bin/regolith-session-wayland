@@ -23,6 +23,7 @@ if [ -z "${NOTIFY_SOCKET-}" ]; then
 fi
 
 # --------- Script Main -----------
+use_regolith_settings # Regolith's own dconf settings, apart from plain GNOME's
 clear_wm_sockets    # SWAYSOCK and I3SOCK of an earlier session
 resolve_default_config_file
 

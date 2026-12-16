@@ -65,6 +65,11 @@ session=$1 fail=0
 export XDG_SESSION_TYPE=$session XDG_RUNTIME_DIR="$AUTOPKGTEST_TMP/xdg-$session"
 export GSETTINGS_BACKEND=dconf
 mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+# Read and write Regolith's settings, as the session's clients do
+DCONF_PROFILE=$(bash -c '. /usr/lib/regolith/regolith-session-common.sh
+                         use_regolith_settings --outside-session
+                         echo "$DCONF_PROFILE"')
+export DCONF_PROFILE
 looks="$HOME/.config/regolith3/looks"
 user="$HOME/.config/regolith3/Xresources"
 stylesheet="$HOME/.config/regolith3/generated/ilia.css"
