@@ -9,7 +9,9 @@ source /usr/lib/regolith/regolith-session-common.sh
 print_file() {
   if [ -f "$1" ]; then
     echo "--- $1:"
-    cat "$1"
+    cat "$1" || true
+    # Keep the next header on its own line
+    if [ -n "$(tail -c 1 "$1" 2>/dev/null)" ]; then echo; fi
   else
     echo "--- [$1 does not exist]"
   fi
@@ -61,6 +63,100 @@ print_settings() {
   gsettings list-recursively "$1" 2>/dev/null || echo "--- [schema $1 is not installed]"
 }
 
+# Read an os-release(5) file into OS_RELEASE. It is parsed as data, never
+# sourced: one pair of enclosing quotes is removed and, inside double quotes,
+# a backslash escapes the next character.
+declare -A OS_RELEASE=()
+read_os_release() {
+  local key value unescaped
+  while IFS='=' read -r key value || [ -n "$key" ]; do
+    if [[ ! $key =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then continue; fi
+    case "$value" in
+      \"*\")
+        value=${value:1:${#value}-2}
+        unescaped=""
+        while [[ $value == *\\?* ]]; do
+          unescaped+=${value%%\\*}
+          value=${value#*\\}
+          unescaped+=${value:0:1}
+          value=${value:1}
+        done
+        value=$unescaped$value
+        ;;
+      \'*\') value=${value:1:${#value}-2} ;;
+    esac
+    OS_RELEASE[$key]=$value
+  done <"$1"
+}
+
+print_distribution() {
+  local file os_release="" name
+  echo "--- Distribution"
+  for file in /etc/os-release /usr/lib/os-release; do
+    if [ -r "$file" ] && read_os_release "$file" 2>/dev/null; then
+      os_release=$file
+      break
+    fi
+  done
+  name=${OS_RELEASE[PRETTY_NAME]:-}
+  if [ -z "$name" ] && [ -n "${OS_RELEASE[NAME]:-}" ]; then
+    name="${OS_RELEASE[NAME]}${OS_RELEASE[VERSION]:+ ${OS_RELEASE[VERSION]}}"
+  fi
+  echo "Name: ${name:-unknown}"
+  echo "Version: ${OS_RELEASE[VERSION_ID]:-unknown}"
+  echo "Codename: ${OS_RELEASE[VERSION_CODENAME]:-${OS_RELEASE[UBUNTU_CODENAME]:-unknown}}"
+  echo "ID: ${OS_RELEASE[ID]:-unknown}"
+  echo "ID-like: ${OS_RELEASE[ID_LIKE]:-unknown}"
+  print_file "${os_release:-/etc/os-release}"
+}
+
+# Packages built by the Regolith project, as dpkg-query and rpm glob patterns
+REGOLITH_PACKAGES=('*regolith*' 'i3xrocks*' i3-next-workspace ilia remontoire 'trawl*' 'libtrawl*' xrescat)
+
+print_packages() {
+  local state name version listed
+  echo "--- Regolith packages"
+  if command -v dpkg-query >/dev/null; then
+    echo "dpkg:"
+    # dpkg-query sorts by name, and fails when a pattern matches nothing
+    listed=$(
+      dpkg-query -W -f='${db:Status-Status} ${binary:Package} ${Version}\n' "${REGOLITH_PACKAGES[@]}" 2>/dev/null \
+        | while read -r state name version; do
+          case "$state" in
+            installed) echo "$name $version" ;;
+            config-files | not-installed) ;;
+            *) echo "$name $version ($state)" ;;
+          esac
+        done
+    ) || true
+    echo "${listed:-[no Regolith packages installed]}"
+  fi
+  if command -v rpm >/dev/null; then
+    echo "rpm:"
+    listed=$(rpm -qa --qf '%{NEVRA}\n' "${REGOLITH_PACKAGES[@]}" 2>/dev/null | LC_ALL=C sort) || true
+    echo "${listed:-[no Regolith packages installed]}"
+  fi
+  if ! command -v dpkg-query >/dev/null && ! command -v rpm >/dev/null; then
+    echo "[neither dpkg-query nor rpm is available]"
+  fi
+}
+
+# The apt and dnf source files that refer to Regolith outside of comments,
+# without their comments and blank lines
+print_sources() {
+  local file found=false
+  echo "--- Regolith package sources"
+  for file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list \
+    /etc/apt/sources.list.d/*.sources /etc/yum.repos.d/*.repo; do
+    if [ -r "$file" ] && grep -qi '^[^#;]*regolith' "$file" 2>/dev/null; then
+      echo "--- $file:"
+      grep -v -e '^[[:space:]]*[#;]' -e '^[[:space:]]*$' "$file" || true
+      found=true
+    fi
+  done
+  if ! $found; then echo "--- [no Regolith package sources found]"; fi
+}
+
 # Which window manager to describe: the one of the session this runs in. From
 # a text console or ssh there is none, so describe each installed Regolith
 # session, and i3 (as before) when neither session file is found.
@@ -92,6 +188,9 @@ echo "--- System Info "
 uname -a
 
 print_file /etc/lsb-release
+print_distribution
+print_packages
+print_sources
 
 echo "--- Xresources"
 # The sources a login merges, in order: the system ones (unless a display
@@ -127,7 +226,7 @@ fi
 
 if [ -d "/usr/share/i3xrocks" ]; then
   echo "--- i3xrocks config"
-  find /usr/share/i3xrocks
+  find /usr/share/i3xrocks || true
 else
   echo "--- [/usr/share/i3xrocks does not exist]"
 fi
