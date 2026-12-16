@@ -36,6 +36,7 @@ Requires:       (xorg-x11-server-Xorg and xorg-x11-drv-libinput)
 Requires:       xrescat
 Recommends:     i3-next-workspace
 Recommends:     i3xrocks-battery
+Recommends:     i3xrocks-brightness
 Recommends:     i3xrocks-cpu-usage
 Recommends:     i3xrocks-disk-capacity
 Recommends:     i3xrocks-keyboard-layout
@@ -95,8 +96,10 @@ necessary to start a Regolith sway session.
 Summary:        Common files for regolith X11 session
 %{?systemd_requires}
 Requires:       cpp
+Requires:       dconf
 Requires:       fontconfig
 Requires:       pango
+Requires:       glib2
 Requires:       python3
 Requires:       python3-gobject
 Requires:       regolith-resource-loader
@@ -201,5 +204,5 @@ rm -f %{_localstatedir}/lib/rpm-state/regolith-session-user-preset.old
 %config(noreplace) /etc/xdg/autostart/gnome-flashback-polkit.desktop
 
 %changelog
-* Mon Dec 14 2026 Joseph Moon <joemoonmeta@meta.com> - 1.3.1-1
+* Wed Dec 16 2026 Joseph Moon <joemoonmeta@meta.com> - 1.3.1-1
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)
