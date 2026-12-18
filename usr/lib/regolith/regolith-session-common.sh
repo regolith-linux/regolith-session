@@ -900,6 +900,52 @@ reload_sway_resources() {
     load_sway_resources
 }
 
+# In the Wayland session, X11 applications read their resources from
+# XWayland's resource database, as they read the X server's in the X11
+# session; trawl holds them for sway and Regolith's programs only. sway starts
+# XWayland with the session in the "force" mode of wm.xwayland.mode, its
+# default. In the "enable" mode it starts XWayland on the first connection to
+# its display, so nothing connects to it then; "disable" runs no XWayland.
+# Succeeds if XWayland runs with the session, its display answers and xrdb is
+# installed.
+xwayland_resources_wanted() {
+    [ -n "${DISPLAY-}" ] || return 1
+    command -v xrdb >/dev/null 2>&1 || return 1
+    [ "$(trawlcat wm.xwayland.mode force 2>/dev/null)" == force ] || return 1
+    xrdb -query >/dev/null 2>&1
+}
+
+# Load the X resources into XWayland as the X11 login loads them into the X
+# server (load_i3_resources), without the workspace names made for i3 and
+# without apply_user_xft_dpi: GNOME Flashback, whose display scale it waits
+# for, does not run in the Wayland session
+load_xwayland_resources() {
+    load_standard_xres # ~/.Xdefaults and ~/.Xresources
+    load_regolith_xres # ~/.config/regolith3/Xresources and the look
+    apply_xres_font_settings # The fonts chosen with 'regolith-look font'
+}
+
+# Rebuild XWayland's X resources from scratch, as reload_i3_resources rebuilds
+# the X server's, if XWayland runs with the session
+reload_xwayland_resources() {
+    xwayland_resources_wanted || return 0
+    clear_xres
+    load_xwayland_resources
+}
+
+# gsd-xsettings writes Xft.dpi and its other resources into the X resources a
+# moment after systemd counts it as started, once it owns its D-Bus name; it
+# answers D-Bus calls only after that. Make one call before merging into the
+# resources, which would race with its write. Without gsd-xsettings on the bus
+# it fails at once.
+wait_for_xsettings() {
+    command -v busctl >/dev/null 2>&1 || return 0
+    timeout 5 busctl --user --auto-start=no --timeout=5 call \
+        org.gnome.SettingsDaemon.XSettings /org/gtk/Settings \
+        org.freedesktop.DBus.Properties Get ss org.gtk.Settings Modules \
+        >/dev/null 2>&1 || true
+}
+
 # Read the record of the look applied last into APPLIED_LOOK_PATH and
 # APPLIED_LOOK_SETTINGS (values by "<schema> <key>"). Sets HAS_LOOK_RECORD to
 # "true" if there is a record, "false" if there is none.

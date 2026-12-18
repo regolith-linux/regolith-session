@@ -1,0 +1,18 @@
+[Unit]
+Description=Regolith X resources for XWayland
+CollectMode=inactive-or-failed
+
+# sway starts gnome-session-x11-services-ready.target once XWayland runs. The
+# X11 session starts it too, but loads the X server's resources itself.
+ConditionEnvironment=XDG_SESSION_DESKTOP=regolith-wayland
+
+# After gsd-xsettings, whose Xft.* and Xcursor.* resources are kept, and, as
+# gsd-xsettings, before the target, so that the X11 services it starts find
+# the resources
+After=org.gnome.SettingsDaemon.XSettings.service
+Before=gnome-session-x11-services-ready.target
+
+[Service]
+Slice=session.slice
+Type=oneshot
+ExecStart=/usr/lib/regolith/regolith-load-xwayland-resources

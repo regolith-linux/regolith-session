@@ -214,6 +214,9 @@ refresh() {
         WM_RELOAD="swaymsg reload"
         workspace_names OLD_WORKSPACE_NAMES # before the resources change
         reload_sway_resources
+        # The X11 applications' resources, if XWayland runs; a failure there
+        # must not stop the refresh
+        reload_xwayland_resources || echo "Could not load the X resources into XWayland" >&2
         swaymsg -t send_tick '{"status": "reload_pending"}'
     else
         workspace_names OLD_WORKSPACE_NAMES # before the resources change
