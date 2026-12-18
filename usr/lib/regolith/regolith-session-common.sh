@@ -906,11 +906,12 @@ reload_sway_resources() {
 # XWayland with the session in the "force" mode of wm.xwayland.mode, its
 # default. In the "enable" mode it starts XWayland on the first connection to
 # its display, so nothing connects to it then; "disable" runs no XWayland.
-# Succeeds if XWayland runs with the session, its display answers and xrdb is
-# installed.
+# Succeeds if XWayland runs with the session, its display answers and the X
+# resource tools are installed.
 xwayland_resources_wanted() {
     [ -n "${DISPLAY-}" ] || return 1
     command -v xrdb >/dev/null 2>&1 || return 1
+    command -v xrescat >/dev/null 2>&1 || return 1
     [ "$(trawlcat wm.xwayland.mode force 2>/dev/null)" == force ] || return 1
     xrdb -query >/dev/null 2>&1
 }
