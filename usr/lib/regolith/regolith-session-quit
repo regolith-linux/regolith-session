@@ -1,0 +1,54 @@
+#!/bin/bash
+# Log out, reboot or power off from a Regolith session.
+#
+# In a standalone session (see regolith-session-standalone) there is no
+# gnome-session to ask, so gnome-session-quit can't end it. The session sets
+# the logout, reboot and power-off keys (wm.program.logout, wm.program.reboot
+# and wm.program.shutdown) to this instead. It asks first, as
+# gnome-session-quit does, then ends the window manager, which ends the
+# session. For reboot and power-off the session asks logind to reboot or
+# power off once it has stopped.
+#
+# Elsewhere it runs gnome-session-quit.
+#
+# Usage: regolith-session-quit [--no-prompt] logout|reboot|power-off
+
+set -u
+
+prompt=1 action=
+for arg in "$@"; do
+    case "$arg" in
+        --no-prompt) prompt=0 ;;
+        logout | reboot | power-off) action=$arg ;;
+        *) echo "Usage: $0 [--no-prompt] logout|reboot|power-off" >&2; exit 2 ;;
+    esac
+done
+if [ -z "$action" ]; then
+    echo "Usage: $0 [--no-prompt] logout|reboot|power-off" >&2
+    exit 2
+fi
+
+if [ "${REGOLITH_SESSION_MODE-}" != standalone ] || [ -z "${REGOLITH_SESSION_DIR-}" ]; then
+    if [ "$prompt" = 1 ]; then
+        exec gnome-session-quit "--$action"
+    fi
+    exec gnome-session-quit "--$action" --no-prompt
+fi
+
+if [ "$prompt" = 1 ]; then
+    case "$action" in
+        logout) message="Log out of this Regolith session?" label="Log out" ;;
+        reboot) message="Restart the computer? This ends all of your sessions." label="Restart" ;;
+        power-off) message="Power off the computer? This ends all of your sessions." label="Power off" ;;
+    esac
+    if [ "${XDG_SESSION_TYPE-}" = wayland ]; then
+        exec swaynag -t warning -m "$message" -Z "$label" "$0 --no-prompt $action"
+    fi
+    exec i3-nagbar -t warning -m "$message" -B "$label" "$0 --no-prompt $action"
+fi
+
+echo "$action" > "$REGOLITH_SESSION_DIR/quit-action"
+if [ "${XDG_SESSION_TYPE-}" = wayland ]; then
+    exec swaymsg exit
+fi
+exec i3-msg exit

@@ -3,4 +3,7 @@ usr/lib/regolith/regolith-session-common.sh
 usr/bin/regolith-look
 usr/lib/regolith/regolith-xres-cpp
 usr/lib/regolith/regolith-look-font
+usr/lib/regolith/regolith-session-standalone
+usr/lib/regolith/regolith-session-quit
+usr/lib/regolith/regolith-session-bus-bridge
 usr/lib/systemd/user/regolith-post-logout.service
