@@ -1,10 +1,124 @@
 #!/bin/bash
 # This is a helper script to perform common tasks with regolith looks.
 
-set -Eeu -o pipefail
+# The follower checks the status of its monitor and switch commands itself.
+case ${1-} in
+    --follow-style) set -u -o pipefail ;;
+    *) set -Eeu -o pipefail ;;
+esac
 
 # Load common functions
 source /usr/lib/regolith/regolith-session-common.sh
+
+# Private entry point started by the session scripts alongside the window manager.
+if [ "${1-}" == "--follow-style" ]; then
+    # Status of --switch when the look of the pair is not due (any more)
+    NOT_DUE=64
+
+    # --switch: a switch, run by the follower holding the look lock. Read the pair,
+    # the style and the look in use again, now that no other look change can run,
+    # and apply the look of the pair only if it is still due: since the follower
+    # looked, an explicit 'regolith-look set' or 'style-pair' may have applied it
+    # or cleared the pair.
+    if [ "${2-}" == "--switch" ]; then
+        follow_style_pair --quiet || exit "$NOT_DUE"
+        in_use=$(override_file_value regolith.look.path) || in_use=""
+        [ "$in_use" != "$STYLE_PAIR_LOOK_PATH" ] || exit "$NOT_DUE"
+        REGOLITH_LOOK_LOCKED=1 exec regolith-look refresh
+    fi
+
+    session_pid=${2-}
+    [[ $session_pid =~ ^[1-9][0-9]*$ ]] && kill -0 "$session_pid" 2>/dev/null || exit 0
+
+    switch_pid="" attempted=""
+
+    # shellcheck disable=SC2317,SC2329 # the traps run it
+    end_follower() {
+        trap - EXIT TERM INT HUP
+        # A switch runs under flock: stop what flock runs too
+        [ -z "$switch_pid" ] || pkill -TERM -P "$switch_pid" 2>/dev/null
+        # Stop every child, not only the recorded ones: stopped just after the
+        # monitor started, its pid is not known yet, and the wait below
+        # would then wait for a monitor that runs on
+        pkill -TERM -P "$$" 2>/dev/null
+        wait 2>/dev/null
+        exit 0
+    }
+    trap end_follower EXIT TERM INT HUP
+
+    # sway sets SWAYSOCK only for what it starts. Use the socket of the sway the
+    # session script runs (sway names it after its uid and pid).
+    use_session_sway() {
+        local pid socket
+        pid=$(pgrep -P "$session_pid" -x sway 2>/dev/null | head -n 1)
+        [ -n "$pid" ] || return 1
+        socket="${XDG_RUNTIME_DIR:-/tmp}/sway-ipc.$(id -u).$pid.sock"
+        [ -S "$socket" ] || return 1
+        export SWAYSOCK=$socket I3SOCK=$socket
+    }
+
+    # Apply the look of the pair for the current style unless it is the look in
+    # use already. Notifications that leave the style class as it was (the same
+    # value again, default and prefer-light, a write to plain GNOME's settings
+    # that Regolith's don't see, a pair naming one look twice) find it in use. A
+    # look that could not be recorded is not tried again until another is due.
+    # The switch itself runs holding the look lock, and checks again there.
+    follow_style() {
+        local in_use status tries=2
+        while [ "$tries" -gt 0 ]; do
+            tries=$((tries - 1))
+            if ! follow_style_pair --quiet; then
+                attempted=""
+                return 0
+            fi
+            in_use=$(override_file_value regolith.look.path) || in_use=""
+            if [ "$in_use" == "$STYLE_PAIR_LOOK_PATH" ]; then
+                attempted=""
+                return 0
+            fi
+            [ "$STYLE_PAIR_LOOK_PATH" != "$attempted" ] || return 0
+            if [[ ${XDG_SESSION_TYPE-} == "wayland" ]]; then
+                use_session_sway || return 0
+            fi
+            # In the background, so that stopping the follower doesn't wait for it
+            set_look_lock_prefix "$LOOK_SWITCH_LOCK_TIMEOUT"
+            "${LOOK_LOCK_PREFIX[@]}" "$0" --follow-style --switch &
+            switch_pid=$!
+            status=0
+            wait "$switch_pid" || status=$?
+            switch_pid=""
+            case $status in
+                "$NOT_DUE") attempted=""; return 0 ;;
+                # Another look change kept the lock: look again
+                "$LOOK_LOCK_BUSY") attempted="" ;;
+                0) attempted=$STYLE_PAIR_LOOK_PATH; return 0 ;;
+                *)
+                    attempted=$STYLE_PAIR_LOOK_PATH
+                    echo "Could not apply the look $STYLE_PAIR_LOOK_PATH for the light/dark style" >&2
+                    return 0 ;;
+            esac
+        done
+    }
+
+    exec {events}< <(exec gsettings monitor org.gnome.desktop.interface color-scheme 2>/dev/null)
+
+    # A change between the login and the start of the monitor
+    follow_style
+
+    while :; do
+        IFS= read -r -t 1 -u "$events" _
+        status=$?
+        if [ "$status" -eq 0 ]; then
+            # Take quick successive changes together: act on the last one
+            while IFS= read -r -t 0.15 -u "$events" _; do :; done
+            follow_style
+        elif [ "$status" -le 128 ]; then
+            break # the monitor ended
+        fi
+        kill -0 "$session_pid" 2>/dev/null || break
+    done
+    exit 0
+fi
 
 if [ "$#" -lt 1 ]; then
     echo "Usage: regolith-look <command>"
@@ -12,6 +126,8 @@ if [ "$#" -lt 1 ]; then
     echo "    refresh - Update the current session look based on Xresources values"
     echo "    list - Display the looks installed in /usr/share/regolith-look and in the looks directories of the administrators and the user"
     echo "    set <look> - Write a global override file in the user dir to specify the desired look"
+    echo "    style-pair <light> <dark> - Use the light look or the dark look, as the light/dark style says"
+    echo "    style-pair off - Stop following the light/dark style, keeping the look in use"
     echo "    font - Display the interface and monospace fonts of the current session"
     echo "    font set interface|monospace <font> - Use a font, as a Pango font description such as 'Liberation Mono 11'"
     echo "    font reset [interface|monospace] - Use the look's fonts again"
@@ -23,13 +139,27 @@ fi
 
 COMMAND=$1
 
-# The looks directories, in the order 'set' looks a name up in: the user's,
-# the administrators', the most important first, then the shipped looks
-LOOK_ROOTS=("$USER_LOOK_ROOT")
-for dir in "${SYSTEM_CONFIG_DIRS[@]}"; do
-    LOOK_ROOTS+=("$dir/looks")
-done
-LOOK_ROOTS+=("$DEFAULT_LOOK_ROOT")
+# set, style-pair and refresh change the look: run the command again holding
+# the look lock, so that it runs alone, not interleaved with another look
+# change or a switch of the style follower. If the lock is still taken after
+# LOOK_LOCK_TIMEOUT seconds, the command fails without changing anything:
+# going on beside the other change could restart the window manager twice or
+# lose a restart.
+if [ -n "${REGOLITH_LOOK_LOCKED-}" ]; then
+    unset REGOLITH_LOOK_LOCKED
+else
+    case $COMMAND in
+        set | style-pair | refresh)
+            status=0
+            REGOLITH_LOOK_LOCKED=1 with_look_lock "$0" "$@" || status=$?
+            if [ "$status" -eq "$LOOK_LOCK_BUSY" ]; then
+                echo "Another look change has held $(look_lock_file) for $LOOK_LOCK_TIMEOUT seconds; nothing was changed. Try again once it has finished." >&2
+                exit 1
+            fi
+            exit "$status"
+            ;;
+    esac
+fi
 
 WM_RELOAD="i3-msg -q restart"
 
@@ -217,6 +347,8 @@ rename_open_workspaces() {
 refresh() {
     # Write to Regolith's settings, not plain GNOME's, also outside a session
     use_regolith_settings --outside-session
+    # With a light/dark look pair, the look of the pair for the current style
+    apply_style_pair
 
     if [[ ${XDG_SESSION_TYPE-} == "wayland" ]]; then
         WM_RELOAD="swaymsg reload"
@@ -398,9 +530,10 @@ set_look() {
         exit 1
     fi
 
-    # An override file that cannot be updated is left as it is, and named
-    # once: the refresh below does not name it again
-    if ! record_look "$USER_XRESOURCE_OVERRIDE_FILE"; then
+    # An explicit look ends a light/dark look pair. An override file that
+    # cannot be updated is left as it is, and named once: the refresh below
+    # does not name it again
+    if ! forget_style_pair || ! record_look "$USER_XRESOURCE_OVERRIDE_FILE"; then
         xres_name_once "$USER_XRESOURCE_OVERRIDE_FILE" \
             "Could not record the look in $USER_XRESOURCE_OVERRIDE_FILE, leaving it as it is"
     fi
@@ -409,33 +542,56 @@ set_look() {
     refresh
 }
 
-# Write regolith.look.path into the override file, the user's Xresources,
-# creating it and its directory in a home without any Regolith configuration.
-# Fails, leaving the file as it is, if it is there but is not a regular file
-# that can be read and written. The file may be a link to the user's own
-# file: edit that file and keep the link.
-record_look() { # record_look <override file>
-    local file=$1
-    if [ -e "$file" ] || [ -L "$file" ]; then
-        [ -f "$file" ] && [ -r "$file" ] && [ -w "$file" ] || return 1
-
-        # Unset any existing values
-        # remove existing declaration comments
-        sed -i --follow-symlinks '/^!regolith\.look\.path/d' "$file" 2>/dev/null || return 1
-
-        # disable existing declarations
-        sed -i --follow-symlinks 's/^\([[:space:]]*regolith\.look\.path[[:space:]]*:\)/!\1/' "$file" 2>/dev/null || return 1
-
-        # The new declaration goes on a line of its own
-        if [ -n "$(tail -c 1 "$file")" ]; then
-            echo 2>/dev/null >> "$file" || return 1
+# regolith-look style-pair <light> <dark> | off: record the two looks in the
+# user's Xresources as regolith.look.light and regolith.look.dark, and use the
+# one for the current light/dark style now, as 'set' would; the sessions then
+# follow the style with them. "off" removes the pair and keeps the look in use.
+# The names are looked up as 'set' looks up its argument.
+style_pair() {
+    local light dark light_path dark_path look
+    if [ "$#" -eq 1 ] && [ "$1" == "off" ]; then
+        if ! forget_style_pair; then
+            echo "Could not remove the light/dark look pair from $USER_XRESOURCE_OVERRIDE_FILE" >&2
+            exit 1
         fi
+        return 0
+    fi
+    if [ "$#" -ne 2 ] || [ -z "$1" ] || [ -z "$2" ]; then
+        echo "Usage: regolith-look style-pair <light> <dark>" >&2
+        echo "       regolith-look style-pair off" >&2
+        exit 1
+    fi
+    light=$1 dark=$2
+    for look in "$light" "$dark"; do
+        case $look in
+            */* | . | ..)
+                echo "Invalid look name: $look" >&2
+                echo "Run 'regolith-look list' to see the installed looks." >&2
+                exit 1 ;;
+        esac
+        if ! resolve_look_name "$look" >/dev/null; then
+            echo "Unable to find look $look in $(look_dirs_text)" >&2
+            echo "Run 'regolith-look list' to see the installed looks." >&2
+            exit 1
+        fi
+    done
+    light_path=$(resolve_look_name "$light")
+    dark_path=$(resolve_look_name "$dark")
+
+    # The style in Regolith's settings
+    use_regolith_settings --outside-session
+    if style_is_dark; then
+        LOOK_PATH=$dark_path
     else
-        mkdir -p "${file%/*}" 2>/dev/null || return 1
+        LOOK_PATH=$light_path
+    fi
+    if ! record_style_pair "$light" "$dark"; then
+        echo "Could not record the light/dark look pair in $USER_XRESOURCE_OVERRIDE_FILE, leaving it as it is" >&2
+        exit 1
     fi
 
-    # add new declaration
-    printf 'regolith.look.path: %s\n' "$LOOK_PATH" 2>/dev/null >> "$file" || return 1
+    # refresh applies the look of the pair, as for 'set'
+    refresh
 }
 
 # Print the name of every look once, in byte order
@@ -540,13 +696,11 @@ elif [ "$COMMAND" == "set" ]; then
         fi
     done
 
-    searched="$DEFAULT_LOOK_ROOT or $USER_LOOK_ROOT"
-    for dir in "${SYSTEM_CONFIG_DIRS[@]}"; do
-        searched+=" or $dir/looks"
-    done
-    echo "Unable to find look $LOOK_NAME in $searched" >&2
+    echo "Unable to find look $LOOK_NAME in $(look_dirs_text)" >&2
     echo "Run 'regolith-look list' to see the installed looks." >&2
     exit 1
+elif [ "$COMMAND" == "style-pair" ]; then
+    style_pair "${@:2}"
 elif [ "$COMMAND" == "separate-gnome" ]; then
     separate_gnome "${@:2}"
 elif [ "$COMMAND" == "list" ]; then
