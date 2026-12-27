@@ -1,0 +1,12 @@
+#!/bin/bash
+# Load the X resources into XWayland when the Wayland session starts it, as the
+# X11 login loads them into the X server, so that X11 applications find the
+# same resources in both sessions. regolith-xwayland-resources.service runs it.
+
+set -Eeu -o pipefail
+source /usr/lib/regolith/regolith-session-common.sh
+
+xwayland_resources_wanted || exit 0
+wait_for_xsettings      # Its Xft.* and Xcursor.* resources, which clear_xres keeps
+clear_xres              # The system resources, as the X11 login without a display manager
+load_xwayland_resources # ~/.Xdefaults, ~/.Xresources, ~/.config/regolith3/Xresources and the look, as 'regolith-look refresh' does

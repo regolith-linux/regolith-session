@@ -1,0 +1,6 @@
+# Added by the Fedora packaging: Fedora's default terminal. Debian and
+# Ubuntu name theirs in gnome-xdg-terminals.list, shipped with
+# xdg-terminal-exec; Fedora's xdg-terminal-exec ships no such list.
+# The new-window action opens a window on every launch; plain "ptyxis"
+# only raises the window that is already open.
+org.gnome.Ptyxis.desktop:new-window

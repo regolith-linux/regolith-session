@@ -359,3 +359,16 @@ Depends: regolith-session-flashback,
          dconf-gsettings-backend,
          dconf-service
 Restrictions: allow-stderr
+
+Tests: config-layers
+Depends: regolith-session-flashback,
+         regolith-session-sway,
+         dbus,
+         xvfb,
+         x11-xserver-utils,
+         xrescat,
+         trawld,
+         trawldb,
+         trawlcat,
+         libglib2.0-bin
+Restrictions: allow-stderr

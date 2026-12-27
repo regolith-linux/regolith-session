@@ -84,8 +84,10 @@ Recommends:
     foot,
     regolith-default-settings,
     regolith-wm-rofication-ilia,
+    x11-xserver-utils,
     xdg-desktop-portal-regolith-wayland-config,
-    xwayland
+    xwayland,
+    xrescat
 Provides: regolith-desktop-session
 Conflicts: session-shortcuts
 Breaks: regolith-sway-audio-idle-inhibit (<< 4.11.11~)

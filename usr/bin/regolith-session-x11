@@ -5,6 +5,9 @@ set -Eeu -o pipefail
 
 source /usr/lib/regolith/regolith-session-common.sh
 
+# The administrators' and the user's i3/env, with or without systemd
+load_session_environment i3
+
 gdm3_xrdb_fixup() {
     if xrescat testkey defaultval > /dev/null 2>&1; then
         echo "xrdb appears to be property initialized, skipping xrdb init"
@@ -13,21 +16,6 @@ gdm3_xrdb_fixup() {
 
         load_system_xres # /etc/X11/Xresources and the other layouts, as startx does
     fi
-}
-
-# regolith-x11.service starts after gsd-xsettings, so that i3 and i3bar find
-# the Xft.dpi it publishes when they start. systemd counts gsd-xsettings as
-# started once it owns its D-Bus name, a moment before it writes Xft.dpi into
-# the X resources; it answers D-Bus calls only after that. Make one call
-# before merging into the resources (a merge would race with its write) and
-# before starting i3. Without gsd-xsettings on the bus it fails at once.
-wait_for_xsettings() {
-    [ -n "${NOTIFY_SOCKET-}" ] || return 0
-    command -v busctl >/dev/null 2>&1 || return 0
-    timeout 5 busctl --user --auto-start=no --timeout=5 call \
-        org.gnome.SettingsDaemon.XSettings /org/gtk/Settings \
-        org.freedesktop.DBus.Properties Get ss org.gtk.Settings Modules \
-        >/dev/null 2>&1 || true
 }
 
 # Check if NOTIFY_SOCKET is available. This is used as a
@@ -48,12 +36,16 @@ fi
 # --------- Script Main -----------
 use_regolith_settings # Regolith's own dconf settings, apart from plain GNOME's
 clear_wm_sockets    # SWAYSOCK and I3SOCK of an earlier session
-wait_for_xsettings  # Xft.dpi at the display scale, before i3 reads it
+# regolith-x11.service starts after gsd-xsettings, so that i3 and i3bar find
+# the Xft.dpi it publishes, at the display scale, when they start
+if [ -n "${NOTIFY_SOCKET-}" ]; then
+    wait_for_xsettings
+fi
 
 gdm3_xrdb_fixup     # Remove when https://bugs.launchpad.net/ubuntu/+source/gdm3/+bug/1955850 is fixed
-load_i3_resources   # ~/.Xdefaults, ~/.Xresources, ~/.config/regolith3/Xresources and the look, as 'regolith-look refresh' does
+reload_i3_resources # system resources, ~/.Xdefaults, ~/.Xresources, the look and the Regolith Xresources, as 'regolith-look refresh' does
 
-UPDATE_FLAG_DIR="$HOME/.config/regolith3/flags"
+# UPDATE_FLAG_DIR is in the user's directory, so a custom XDG_CONFIG_HOME has its own.
 # Configure the desktop settings from the look at the first session load, and
 # again once whenever the look in use is not the one applied last. Logins in
 # between keep the user's settings; 'regolith-look refresh' or
