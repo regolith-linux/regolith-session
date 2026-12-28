@@ -102,6 +102,8 @@ install-regolith-session-common:
 	$(CP) usr/bin/regolith-diagnostic "$(DESTDIR)/usr/bin/"
 	$(INSTALL) -d "$(DESTDIR)/usr/lib/regolith"
 	$(CP) usr/lib/regolith/regolith-session-common.sh "$(DESTDIR)/usr/lib/regolith/"
+	$(INSTALL) -d "$(DESTDIR)/usr/lib/regolith"
+	$(CP) usr/lib/regolith/regolith-look-install.sh "$(DESTDIR)/usr/lib/regolith/"
 	$(INSTALL) -d "$(DESTDIR)/usr/bin"
 	$(CP) usr/bin/regolith-look "$(DESTDIR)/usr/bin/"
 	$(INSTALL) -d "$(DESTDIR)/usr/lib/regolith"

@@ -103,6 +103,7 @@ Requires:       glib2
 Requires:       python3
 Requires:       python3-gobject
 Requires:       regolith-resource-loader
+Recommends:     git-core
 Conflicts:      regolith-session-flashback <= 0.6.4
 Conflicts:      regolith-session-flashback < 1.2.0~
 Conflicts:      regolith-session-sway < 1.2.0~
@@ -194,6 +195,7 @@ rm -f %{_localstatedir}/lib/rpm-state/regolith-session-user-preset.old
 /usr/bin/regolith-diagnostic
 /usr/bin/regolith-look
 /usr/lib/regolith/regolith-look-font
+/usr/lib/regolith/regolith-look-install.sh
 /usr/lib/regolith/regolith-session-common.sh
 /usr/lib/regolith/regolith-xres-cpp
 /usr/lib/systemd/user-preset/80-regolith-session.preset
