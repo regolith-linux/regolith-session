@@ -62,7 +62,7 @@ program_command_resource() {
 # xrdb defines these for the preprocessor in the X11 session, with values
 # from the display, as well as macros named after the display's host, vendor,
 # extensions and visual classes, with the prefixes below. trawldb defines none.
-XRDB_SYMBOLS="HOST SERVERHOST DISPLAY_NUM CLIENTHOST VERSION REVISION VENDOR RELEASE NUM_SCREENS SCREEN_NUM WIDTH HEIGHT X_RESOLUTION Y_RESOLUTION PLANES BITS_PER_RGB CLASS COLOR"
+XRDB_DISPLAY_MACROS="HOST SERVERHOST DISPLAY_NUM CLIENTHOST VERSION REVISION VENDOR RELEASE NUM_SCREENS SCREEN_NUM WIDTH HEIGHT X_RESOLUTION Y_RESOLUTION PLANES BITS_PER_RGB CLASS COLOR"
 XRDB_SYMBOL_PREFIXES="SRVR_ CLNT_ VNDR_ EXT_ CLASS_"
 
 # Characters of a look name, spelled out: outside the C locale a range such
@@ -318,13 +318,17 @@ extract_look() {
 # the session reads them, with LOOK_DIR_MACRO standing for <folder>. Bounded
 # in time and size, as a look could include a file that never ends.
 preprocess_look() {
-    local dir=$1
+    local dir=$1 include
+    local -a include_args=()
     shift
+    for include in "${XRES_INCLUDE_DIRS[@]}"; do
+        include_args+=(-I "$include")
+    done
     (
         ulimit -t 60 2>/dev/null || true
         ulimit -v 1048576 2>/dev/null || true
         ulimit -f 102400 2>/dev/null || true
-        exec timeout 60 "$XRES_CPP" -w -P "$@" -I"$USER_XRESOURCE_SEARCH_PATH" -D"$LOOK_DIR_MACRO=$dir" "$dir/root"
+        exec timeout 60 "$XRES_CPP" -w -P -nostdinc "$@" "${include_args[@]}" -D"$LOOK_DIR_MACRO=$dir" "$dir/root"
     ) </dev/null
 }
 
@@ -487,7 +491,7 @@ read_display_symbols() {
 check_look_symbols() {
     local symbol used pattern symbols
     local -a defines=()
-    symbols=$(printf '%s\n' $XRDB_SYMBOLS $DISPLAY_SYMBOLS | LC_ALL=C sort -u | tr '\n' ' ')
+    symbols=$(printf '%s\n' $XRDB_DISPLAY_MACROS $DISPLAY_SYMBOLS | LC_ALL=C sort -u | tr '\n' ' ')
     symbols=${symbols% }
     for symbol in $symbols; do
         defines+=("-D$symbol")
@@ -577,15 +581,18 @@ xrm_name_regex() {
 #   shell    after exec or exec_always, or in a bar's status command, where a
 #            shell reads it
 #   command  anywhere else: a directive, or a command of the window manager
-# The configuration is the installed one and the user's own partials, which
-# it includes. A variable that set copies from a resource variable stands for
+# Scan the installed configurations and the administrator and user layers.
+# A variable that set copies from a resource variable stands for
 # the same resources. A variable stands for the longest variable name it
 # starts with, as i3 and sway replace them.
 wm_resource_uses() {
-    local -a files=()
-    mapfile -d '' -t files < <(find -L /etc/regolith /usr/share/regolith \
-        "$HOME/.config/regolith3/common-wm/config.d" "$HOME/.config/regolith3/i3/config.d" \
-        "$HOME/.config/regolith3/sway/config.d" -type f -print0 2>/dev/null | LC_ALL=C sort -z)
+    local dir
+    local -a files=() dirs=(/etc/regolith /usr/share/regolith)
+    for dir in "${SYSTEM_CONFIG_DIRS[@]}" "$USER_CONFIG_DIR"; do
+        dirs+=("$dir/common-wm/config.d" "$dir/i3/config.d" "$dir/sway/config.d" \
+            "$dir/i3/config" "$dir/sway/config")
+    done
+    mapfile -d '' -t files < <(find -L "${dirs[@]}" -type f -print0 2>/dev/null | LC_ALL=C sort -zu)
     if [ "${#files[@]}" -eq 0 ]; then
         return 0
     fi
@@ -836,11 +843,9 @@ check_look_display_resources() {
         return 0
     fi
     if ! (
-        ulimit -t 60 2>/dev/null || true
-        ulimit -v 1048576 2>/dev/null || true
-        ulimit -f 102400 2>/dev/null || true
-        exec timeout 60 xrdb -n -load -cpp "$XRES_CPP" -I"$USER_XRESOURCE_SEARCH_PATH" -D"$LOOK_DIR_MACRO=$1" "$1/root"
-    ) </dev/null >"$WORK_DIR/display-resources" 2>"$WORK_DIR/display-errors"; then
+        xrdb_symbols
+        preprocess_look "$1" "${XRDB_SYMBOLS[@]}" | timeout 60 xrdb -n -nocpp -load
+    ) >"$WORK_DIR/display-resources" 2>"$WORK_DIR/display-errors"; then
         look_error "root: the look does not read cleanly in the X11 session:"
         sed 's/^/    /' "$WORK_DIR/display-errors" >&2
         return 1
@@ -962,9 +967,15 @@ check_look_redirect() {
 # from <file>, with the file and line it comes from, which may be a file that
 # <file> includes
 resource_entries() {
-    local file=$1
+    local file=$1 dir resources
+    local -a include_args=()
     shift
-    { "$XRES_CPP" -w "$@" "$file" </dev/null 2>/dev/null || true; } | LC_ALL=C awk '
+    for dir in "${XRES_INCLUDE_DIRS[@]}"; do
+        include_args+=(-I "$dir")
+    done
+    is_settings_file "$file" || return 0
+    resources=$("$XRES_CPP" -w -nostdinc "$@" "${include_args[@]}" "$file" </dev/null 2>/dev/null) || return 0
+    LC_ALL=C awk '
         # Line markers: # <line> "<file>" <flags>
         /^# [0-9]+ "/ {
             line = $2
@@ -992,33 +1003,28 @@ resource_entries() {
                 printf "%s\t%d\t%s\t%s\n", file, line, name, value
             }
             line++
-        }'
+        }' <<< "$resources"
 }
 
-# Print the resource entries of the user's resource files, as resource_entries
-# does, in the order the session merges them
+# Prefix each entry with its top-level file, so the lookup can take all
+# layers into account and removal can leave the administrators' files alone.
 selection_entries() {
-    local line
+    local file entry
     local -a defines=()
     if [ "$RESOURCE_GETTER" == "xrescat" ] && [ -n "${DISPLAY-}" ]; then
-        while IFS= read -r line; do
-            # xrdb -symbols quotes values for the shell; xrdb's cpp gets them bare
-            if [[ "$line" =~ ^(-D[^=]*=)\"(.*)\"$ ]]; then
-                line=${BASH_REMATCH[1]}${BASH_REMATCH[2]}
-            fi
-            defines+=("$line")
-        done < <(timeout 10 xrdb -symbols </dev/null 2>/dev/null || true)
+        xrdb_symbols
+        defines=("${XRDB_SYMBOLS[@]}")
     fi
-    # The login looks up #include <file> of these two in the home directory
-    if [ -f "$BASELINE_XDEFAULTS_FILE" ]; then
-        resource_entries "$BASELINE_XDEFAULTS_FILE" "${defines[@]}" -I"$HOME"
-    fi
-    if [ -f "$BASELINE_XRESOURCE_FILE" ]; then
-        resource_entries "$BASELINE_XRESOURCE_FILE" "${defines[@]}" -I"$HOME"
-    fi
-    if [ -f "$USER_XRESOURCE_OVERRIDE_FILE" ]; then
-        resource_entries "$USER_XRESOURCE_OVERRIDE_FILE" "${defines[@]}" -I"$USER_XRESOURCE_SEARCH_PATH"
-    fi
+    resolve_layer_xres_files
+    for file in "$BASELINE_XDEFAULTS_FILE" "$BASELINE_XRESOURCE_FILE" "${LAYER_XRESOURCE_FILES[@]}"; do
+        local -a home_include=()
+        case $file in
+            "$BASELINE_XDEFAULTS_FILE" | "$BASELINE_XRESOURCE_FILE") home_include=(-I "$HOME") ;;
+        esac
+        while IFS= read -r entry; do
+            printf '%s\t%s\n' "$file" "$entry"
+        done < <(resource_entries "$file" "${defines[@]}" "${home_include[@]}")
+    done
 }
 
 # look_path_value <getter> <value>: set REPLY to <value> as the getter returns
@@ -1086,21 +1092,53 @@ split_entry() {
 # removed look goes.
 declare -a LOOK_IN_USE_LINES=()
 look_in_use() {
-    local folder entry match names exact="" exact_set="" wildcard_names=""
-    local -a entries=() all=()
+    local folder entry source file dir home user_config match names exact="" exact_set="" wildcard_names=""
+    local -a entries=() layers=() admin_dirs=()
+    local -A admin_files=()
     LOOK_IN_USE_LINES=()
     folder=$(realpath -e -- "$1") || return 1
+    home=$(realpath -m -- "$HOME")
+    user_config=$(realpath -m -- "$USER_CONFIG_DIR")
+    for dir in "${SYSTEM_CONFIG_DIRS[@]}"; do
+        admin_dirs+=("$(realpath -m -- "$dir")")
+    done
     mapfile -t entries < <(selection_entries)
     for entry in "${entries[@]}"; do
-        split_entry "$entry"
-        all+=("$ENTRY_NAME" "$ENTRY_VALUE")
+        source=${entry%%$'\t'*}
+        case $source in
+            "$BASELINE_XDEFAULTS_FILE" | "$BASELINE_XRESOURCE_FILE" | "$USER_XRESOURCE_OVERRIDE_FILE") continue ;;
+        esac
+        split_entry "${entry#*$'\t'}"
+        if file=$(realpath -e -- "$ENTRY_FILE"); then
+            admin_files["$file"]=1
+        fi
+    done
+    for entry in "${entries[@]}"; do
+        source=${entry%%$'\t'*}
+        split_entry "${entry#*$'\t'}"
+        if [ "$source" != "$BASELINE_XDEFAULTS_FILE" ] && [ "$source" != "$BASELINE_XRESOURCE_FILE" ]; then
+            layers+=("$ENTRY_NAME" "$ENTRY_VALUE")
+        fi
         look_path_match "$ENTRY_NAME" || continue
         match=$REPLY
         look_path_value "$RESOURCE_GETTER" "$ENTRY_VALUE"
         names=""
         if names_look_folder "$REPLY" "$folder"; then
             names=1
-            LOOK_IN_USE_LINES+=("$ENTRY_FILE"$'\t'"$ENTRY_LINE")
+            if file=$(realpath -e -- "$ENTRY_FILE") && [ -O "$file" ] \
+                && [[ "$file" == "$home/"* || "$file" == "$user_config/"* ]] \
+                && [ -z "${admin_files["$file"]-}" ]; then
+                local writable=1
+                for dir in "${admin_dirs[@]}"; do
+                    if [[ "$file" == "$dir/"* ]]; then
+                        writable=""
+                        break
+                    fi
+                done
+                if [ -n "$writable" ]; then
+                    LOOK_IN_USE_LINES+=("$file"$'\t'"$ENTRY_LINE")
+                fi
+            fi
         fi
         if [ "$match" == "exact" ]; then
             exact=$REPLY
@@ -1110,7 +1148,7 @@ look_in_use() {
         fi
     done
     if [ "$RESOURCE_GETTER" == "trawlcat" ]; then
-        look_path_second_read "$exact" "${all[@]}" && names_look_folder "$REPLY" "$folder"
+        look_path_second_read "$exact" "${layers[@]}" && names_look_folder "$REPLY" "$folder"
     elif [ -n "$exact_set" ]; then
         names_look_folder "$exact" "$folder"
     else
@@ -1122,37 +1160,30 @@ look_in_use() {
 # reads the look twice, and the look it ends up with is the one the second
 # lookup of regolith.look.path chooses. That lookup comes after the root that
 # the first one (<first value>) chose, with LOOK_DIR_MACRO standing for its
-# folder, and the Regolith Xresources have been merged on top of the user's
-# entries, given in merge order. Set REPLY to the value it returns, or fail
-# when it returns none.
+# folder, and the Regolith Xresources layers, given in merge order.
+# Set REPLY to the value it returns.
 look_path_second_read() {
-    local dir=$1 entry value="" found="" i
+    local dir=$1 entry value=$1
     shift
-    if [ ! -d "$dir" ]; then
+    if [ -z "$dir" ] || ! is_settings_file "$dir/root"; then
         resolve_default_look_path
         dir=$DEFAULT_XRESOURCE_LOOK_PATH
     fi
     LOOK_STYLE_ROOT_FILE="$dir/root"
     resolve_look_style_dir
-    local -a entries=("$@")
     while IFS= read -r entry; do
         split_entry "$entry"
-        entries+=("$ENTRY_NAME" "$ENTRY_VALUE")
-    done < <(
-        if [ -f "$LOOK_STYLE_ROOT_FILE" ]; then
-            resource_entries "$LOOK_STYLE_ROOT_FILE" -I"$USER_XRESOURCE_SEARCH_PATH" -D"$LOOK_DIR_MACRO=$LOOK_STYLE_DIR"
+        if [ "$ENTRY_NAME" == "regolith.look.path" ]; then
+            value=$ENTRY_VALUE
         fi
-        if [ -f "$USER_XRESOURCE_OVERRIDE_FILE" ]; then
-            resource_entries "$USER_XRESOURCE_OVERRIDE_FILE" -I"$USER_XRESOURCE_SEARCH_PATH"
-        fi)
-    for ((i = 0; i + 1 < ${#entries[@]}; i += 2)); do
-        if [ "${entries[i]}" == "regolith.look.path" ]; then
-            value=${entries[i + 1]}
-            found=1
+    done < <(resource_entries "$LOOK_STYLE_ROOT_FILE" -D"$LOOK_DIR_MACRO=$LOOK_STYLE_DIR")
+    while [ "$#" -ge 2 ]; do
+        if [ "$1" == "regolith.look.path" ]; then
+            value=$2
         fi
+        shift 2
     done
     look_path_value trawlcat "$value"
-    [ -n "$found" ]
 }
 
 # unset_look_in_use: delete the lines of LOOK_IN_USE_LINES from their files,
@@ -1243,7 +1274,7 @@ confirm_look() {
 # install <source> [<name>]: fetch a look. Changes neither the look in use
 # nor the session.
 install_look() {
-    local source name dir
+    local source name dir root
     parse_look_options "$@"
     set -- "${LOOK_ARGS[@]}"
     source=${1-}
@@ -1267,10 +1298,12 @@ install_look() {
     LOOK_LABEL=$name
     dir="$USER_LOOK_ROOT/$name"
     lock_looks
-    if [ -d "$DEFAULT_LOOK_ROOT/$name" ]; then
-        look_error "a look named $name ships with the system in $DEFAULT_LOOK_ROOT"
-        exit 1
-    fi
+    for root in "${LOOK_ROOTS[@]:1}"; do
+        if [ -d "$root/$name" ]; then
+            look_error "a look named $name already exists in $root"
+            exit 1
+        fi
+    done
     if [ -e "$dir" ] || [ -L "$dir" ]; then
         look_error "$dir already exists"
         exit 1
