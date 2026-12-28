@@ -813,6 +813,21 @@ set_active_look_path() {
     ACTIVE_LOOK_PATH=$(realpath -m -s -- "${LOOK_STYLE_ROOT_FILE%/root}")
 }
 
+# Macro that stands for the folder of the look being read, so that a look
+# can name its own files wherever it is installed:
+#   ilia.stylesheet: REGOLITH_LOOK_DIR/ilia.css
+LOOK_DIR_MACRO="REGOLITH_LOOK_DIR"
+
+# Set LOOK_STYLE_DIR to the folder of the look root file LOOK_STYLE_ROOT_FILE,
+# without a slash on the end. The look's files are read with LOOK_DIR_MACRO
+# standing for it.
+resolve_look_style_dir() {
+    LOOK_STYLE_DIR="${LOOK_STYLE_ROOT_FILE%/root}"
+    while [[ "$LOOK_STYLE_DIR" == ?*/ ]]; do
+        LOOK_STYLE_DIR="${LOOK_STYLE_DIR%/}"
+    done
+}
+
 # Set LOOK_STYLE_ROOT_PATH to the look in use, from the resources merged so
 # far: the directory regolith.look.path names, when it holds a root file, or
 # else the most recently installed look. LOOK_STYLE_ROOT_FILE is its root.
@@ -841,10 +856,11 @@ load_regolith_xres() {
     fi
 
     resolve_look_path xrescat
+    resolve_look_style_dir
 
     ACTIVE_LOOK_PATH=""
     if is_settings_file "$LOOK_STYLE_ROOT_FILE"; then
-        xrdb_merge_file "$LOOK_STYLE_ROOT_FILE"
+        xrdb_merge_file "$LOOK_STYLE_ROOT_FILE" -D "$LOOK_DIR_MACRO=$LOOK_STYLE_DIR"
         set_active_look_path
     fi #TODO: emit some dialog notifying user of invalid configuration on else
 
@@ -938,10 +954,11 @@ load_regolith_trawlres() {
     fi
 
     resolve_look_path trawlcat
+    resolve_look_style_dir
 
     ACTIVE_LOOK_PATH=""
     if is_settings_file "$LOOK_STYLE_ROOT_FILE"; then
-        trawl_merge_file "$LOOK_STYLE_ROOT_FILE"
+        trawl_merge_file "$LOOK_STYLE_ROOT_FILE" -D "$LOOK_DIR_MACRO=$LOOK_STYLE_DIR"
         set_active_look_path
     fi #TODO: emit some dialog notifying user of invalid configuration on else
 
