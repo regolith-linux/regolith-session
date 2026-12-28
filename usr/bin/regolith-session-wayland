@@ -30,6 +30,7 @@ use_regolith_settings # Regolith's own dconf settings, apart from plain GNOME's
 clear_wm_sockets    # SWAYSOCK and I3SOCK of an earlier session
 resolve_default_config_file
 
+apply_style_pair      # With a light/dark look pair, the look for the current style
 reload_sway_resources # system resources, ~/.Xdefaults, ~/.Xresources, the look and the Regolith Xresources, as 'regolith-look refresh' does
 
 export _JAVA_AWT_WM_NONREPARENTING="${_JAVA_AWT_WM_NONREPARENTING:-1}"
@@ -51,11 +52,13 @@ export XDG_CURRENT_DESKTOP="Regolith-Wayland:GNOME:sway"
 unsupported_gpu=$(trawlcat regolith.sway.unsupported_gpu false)
 echo "Regolith is launching Sway with $SWAY_CONFIG_FILE"
 
+start_style_follower # Follows the light/dark style while sway runs
 if [[ "${unsupported_gpu,,}" == "true" ]]; then
     sway -c "$SWAY_CONFIG_FILE" --unsupported-gpu
 else
     sway -c "$SWAY_CONFIG_FILE" 
 fi
+stop_style_follower
 
 # Run the user's post-logout script. In a systemd-managed session,
 # regolith-post-logout.service runs it when the session ends: logging out

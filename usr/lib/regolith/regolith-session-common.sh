@@ -79,6 +79,16 @@ unset _dir
 DEFAULT_LOOK_ROOT="/usr/share/regolith-look"
 USER_LOOK_ROOT="$USER_CONFIG_DIR/looks"
 
+# The looks directories, in the order 'regolith-look set' looks a name up in:
+# the user's, the administrators', the most important first, then the shipped
+# looks
+LOOK_ROOTS=("$USER_LOOK_ROOT")
+for _dir in "${SYSTEM_CONFIG_DIRS[@]}"; do
+    LOOK_ROOTS+=("$_dir/looks")
+done
+LOOK_ROOTS+=("$DEFAULT_LOOK_ROOT")
+unset _dir
+
 # The directory that marks an account's first login (see apply_look_at_login)
 UPDATE_FLAG_DIR="$USER_CONFIG_DIR/flags"
 
@@ -130,6 +140,12 @@ XRES_CPP="/usr/lib/regolith/regolith-xres-cpp"
 # resources from them, and the launcher stylesheet it derives from the look's
 FONT_HELPER="/usr/lib/regolith/regolith-look-font"
 FONT_STYLESHEET_FILE="$HOME/.config/regolith3/generated/ilia.css"
+
+# Light/dark look pair (regolith-look style-pair): the Regolith Xresources
+# entries naming the two looks, and the session's follower of the style
+STYLE_PAIR_LIGHT_KEY="regolith.look.light"
+STYLE_PAIR_DARK_KEY="regolith.look.dark"
+REGOLITH_LOOK="/usr/bin/regolith-look"
 
 # Set the default resource getter
 RESOURCE_GETTER="xrescat"
@@ -292,9 +308,15 @@ use_regolith_settings() {
 # skip_dconf_locked_keys <command...>: run <command> (a look's load_look) with
 # "gsettings set" skipping keys an administrator made read-only with a dconf
 # lock (/etc/dconf/db/*.d/locks). Setting one fails and stops the look halfway.
+# While a light/dark look pair follows the style, the look's color-scheme
+# loses to the user's: the loader leaves it as it is.
 skip_dconf_locked_keys() {
     # shellcheck disable=SC2329 # the look's loader calls it
     gsettings() {
+        if [ "${1-}" == "set" ] && [ "$#" -eq 4 ] && [ "$STYLE_PAIR_ACTIVE" == "true" ] \
+           && [ "$2" == "org.gnome.desktop.interface" ] && [ "$3" == "color-scheme" ]; then
+            return 0
+        fi
         if [ "${1-}" == "set" ] && [ "$#" -eq 4 ] \
            && [ "$(command gsettings writable "$2" "$3" 2>/dev/null)" == "false" ]; then
             echo "Not setting $2 $3: read-only (dconf lock)" >&2
@@ -1316,4 +1338,284 @@ apply_look_at_login() {
     if [ "$LOOK_LOADER_RAN" == "true" ]; then
         mkdir -p "$flag_dir"
     fi
+}
+
+# Write regolith.look.path into the override file, the user's Xresources,
+# creating it and its directory in a home without any Regolith configuration.
+# Fails, leaving the file as it is, if it is there but is not a regular file
+# that can be read and written. The file may be a link to the user's own
+# file: edit that file and keep the link.
+record_look() { # record_look <override file>
+    local file=$1
+    if [ -e "$file" ] || [ -L "$file" ]; then
+        [ -f "$file" ] && [ -r "$file" ] && [ -w "$file" ] || return 1
+
+        # Unset any existing values
+        # remove existing declaration comments
+        sed -i --follow-symlinks '/^!regolith\.look\.path/d' "$file" 2>/dev/null || return 1
+
+        # disable existing declarations
+        sed -i --follow-symlinks 's/^\([[:space:]]*regolith\.look\.path[[:space:]]*:\)/!\1/' "$file" 2>/dev/null || return 1
+
+        # The new declaration goes on a line of its own
+        if [ -n "$(tail -c 1 "$file")" ]; then
+            echo 2>/dev/null >> "$file" || return 1
+        fi
+    else
+        mkdir -p "${file%/*}" 2>/dev/null || return 1
+    fi
+
+    # add new declaration
+    printf 'regolith.look.path: %s\n' "$LOOK_PATH" 2>/dev/null >> "$file" || return 1
+}
+
+# resolve_look_name <name>: print the directory of the installed look <name>,
+# the first in the order of LOOK_ROOTS, as 'regolith-look set' finds it.
+# Fails for an empty name, a name with a "/", "." or "..", or a look that no
+# directory has.
+resolve_look_name() {
+    local name=$1 root
+    case $name in
+        "" | */* | . | ..) return 1 ;;
+    esac
+    for root in "${LOOK_ROOTS[@]}"; do
+        if [ -d "$root/$name" ]; then
+            echo "$root/$name"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Print the looks directories for a message: the shipped looks, the user's,
+# then the administrators'
+look_dirs_text() {
+    local text="$DEFAULT_LOOK_ROOT or $USER_LOOK_ROOT" dir
+    for dir in "${SYSTEM_CONFIG_DIRS[@]}"; do
+        text+=" or $dir/looks"
+    done
+    echo "$text"
+}
+
+# An awk function for the override file: sets(line, key) is true for a line
+# that sets <key> (blanks, the key, blanks and a colon), not for a "!" comment
+XRES_SETS_AWK='
+function sets(line, key,    rest) {
+    sub(/^[ \t]+/, "", line)
+    if (substr(line, 1, length(key)) != key) return 0
+    rest = substr(line, length(key) + 1)
+    sub(/^[ \t]+/, "", rest)
+    return substr(rest, 1, 1) == ":"
+}'
+
+# override_file_value <key>: print the value the override file gives <key>,
+# the last one if it sets it more than once. Fails if it doesn't set it.
+override_file_value() {
+    local file=$USER_XRESOURCE_OVERRIDE_FILE
+    [ -f "$file" ] && [ -r "$file" ] || return 1
+    awk -v key="$1" "$XRES_SETS_AWK"'
+        sets($0, key) {
+            value = $0
+            sub(/^[^:]*:[ \t]*/, "", value)
+            sub(/[ \t\r]+$/, "", value)
+            found = 1
+        }
+        END { if (!found) exit 1; print value }' "$file"
+}
+
+# rewrite_override_file <awk program> <awk options>...: replace the contents of
+# the override file with what the awk program (which gets the sets function)
+# prints for them, keeping the file itself (mode, owner, links), and create
+# the file and its directory if they aren't there. Fails, leaving the file as
+# it is, if it is there but is not a regular file that can be read and
+# written, or if the new contents can't be made.
+rewrite_override_file() {
+    local file=$USER_XRESOURCE_OVERRIDE_FILE program=$1 input tmp status=0
+    shift
+    input=/dev/null
+    if [ -e "$file" ] || [ -L "$file" ]; then
+        [ -f "$file" ] && [ -r "$file" ] && [ -w "$file" ] || return 1
+        input=$file
+    fi
+    tmp=$(mktemp 2>/dev/null) || return 1
+    if awk "$@" "$XRES_SETS_AWK$program" "$input" > "$tmp" 2>/dev/null \
+       && mkdir -p "${file%/*}" 2>/dev/null; then
+        cat "$tmp" 2>/dev/null > "$file" || status=1
+    else
+        status=1
+    fi
+    rm -f "$tmp"
+    return "$status"
+}
+
+# record_style_pair <light> <dark>: set the look pair in the override file and
+# record LOOK_PATH as the look in use, as record_look does, in one write. An
+# earlier pair goes.
+record_style_pair() {
+    rewrite_override_file '
+        /^!regolith\.look\.path/ { next }
+        sets($0, light_key) || sets($0, dark_key) { next }
+        /^[ \t]*regolith\.look\.path[ \t]*:/ { print "!" $0; next }
+        { print }
+        END {
+            print "regolith.look.path: " look
+            print light_key ": " light
+            print dark_key ": " dark
+        }' -v light_key="$STYLE_PAIR_LIGHT_KEY" -v dark_key="$STYLE_PAIR_DARK_KEY" \
+           -v light="$1" -v dark="$2" -v look="$LOOK_PATH"
+}
+
+# forget_style_pair: remove the look pair from the override file. Leaves a file
+# without a pair as it is; fails if one with a pair can't be rewritten.
+forget_style_pair() {
+    override_file_value "$STYLE_PAIR_LIGHT_KEY" >/dev/null \
+        || override_file_value "$STYLE_PAIR_DARK_KEY" >/dev/null \
+        || return 0
+    rewrite_override_file '
+        sets($0, light_key) || sets($0, dark_key) { next }
+        { print }' -v light_key="$STYLE_PAIR_LIGHT_KEY" -v dark_key="$STYLE_PAIR_DARK_KEY"
+}
+
+# Whether the desktop's style, in the settings this process reads (Regolith's
+# own in a session), is dark: prefer-dark is; default and prefer-light aren't
+style_is_dark() {
+    [ "$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null)" == "'prefer-dark'" ]
+}
+
+# Set by follow_style_pair: whether a light/dark look pair follows the style,
+# and the look of the pair for the current style
+STYLE_PAIR_ACTIVE=false
+STYLE_PAIR_LOOK_PATH=""
+
+# follow_style_pair [--quiet]: with a light/dark look pair in the override file
+# whose looks are installed, set STYLE_PAIR_ACTIVE to "true" and
+# STYLE_PAIR_LOOK_PATH to the look for the current style. Fails if there is no
+# usable pair. A pair that names a look that isn't installed, or only one look,
+# counts as none, and is named on stderr unless --quiet.
+# shellcheck disable=SC2120 # the follower passes --quiet
+follow_style_pair() {
+    local quiet=${1-} light dark light_path dark_path problem=""
+    STYLE_PAIR_ACTIVE=false
+    STYLE_PAIR_LOOK_PATH=""
+    light=$(override_file_value "$STYLE_PAIR_LIGHT_KEY") || light=""
+    dark=$(override_file_value "$STYLE_PAIR_DARK_KEY") || dark=""
+    [ -n "$light$dark" ] || return 1
+
+    if [ -z "$light" ]; then
+        problem="$STYLE_PAIR_LIGHT_KEY is not set"
+    elif [ -z "$dark" ]; then
+        problem="$STYLE_PAIR_DARK_KEY is not set"
+    else
+        light_path=$(resolve_look_name "$light") || problem=$light
+        if ! dark_path=$(resolve_look_name "$dark") && [ "$dark" != "$light" ]; then
+            problem="${problem:+$problem or }$dark"
+        fi
+        if [ -n "$problem" ]; then
+            problem="no look $problem in $(look_dirs_text)"
+        fi
+    fi
+    if [ -n "$problem" ]; then
+        if [ "$quiet" != "--quiet" ]; then
+            echo "Ignoring the light/dark look pair in $USER_XRESOURCE_OVERRIDE_FILE: $problem" >&2
+        fi
+        return 1
+    fi
+
+    STYLE_PAIR_ACTIVE=true
+    if style_is_dark; then
+        STYLE_PAIR_LOOK_PATH=$dark_path
+    else
+        STYLE_PAIR_LOOK_PATH=$light_path
+    fi
+}
+
+# Give Regolith's settings database a color-scheme of its own, the value it
+# reads through now, if it has none: from then on a style changed in plain
+# GNOME stays out of the Regolith sessions, as their other settings do.
+pin_style_setting() {
+    local profile value key=/org/gnome/desktop/interface/color-scheme
+    [ -n "${REGOLITH_SETTINGS_DB-}" ] && command -v dconf >/dev/null 2>&1 || return 0
+    profile=$(mktemp 2>/dev/null) || return 0
+    echo "user-db:$REGOLITH_SETTINGS_DB" > "$profile"
+    if [ -z "$(DCONF_PROFILE="$profile" dconf read "$key" 2>/dev/null)" ] \
+       && value=$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null); then
+        DCONF_PROFILE="$profile" dconf write "$key" "$value" 2>/dev/null || :
+    fi
+    rm -f "$profile"
+}
+
+# Called by the logins and 'regolith-look refresh' before the resources are
+# loaded: with a light/dark look pair (regolith-look style-pair), record the
+# look of the pair for the current style as the look in use, so the resources
+# and the look application take that one, and keep the look's color-scheme
+# from replacing the user's.
+apply_style_pair() {
+    follow_style_pair || return 0
+    pin_style_setting
+    if [ "$(override_file_value regolith.look.path || :)" != "$STYLE_PAIR_LOOK_PATH" ]; then
+        LOOK_PATH=$STYLE_PAIR_LOOK_PATH
+        if ! record_look "$USER_XRESOURCE_OVERRIDE_FILE"; then
+            xres_name_once "$USER_XRESOURCE_OVERRIDE_FILE" \
+                "Could not record the look in $USER_XRESOURCE_OVERRIDE_FILE, leaving it as it is"
+        fi
+    fi
+}
+
+# Look changes run one at a time: 'regolith-look set', 'style-pair' and
+# 'refresh' and the switches of the style follower hold the look lock, a file
+# in the user's runtime directory. flock holds it, not the command it runs,
+# so nothing that command starts keeps it, and it is released when flock
+# ends. A 'regolith-look' command waits at most LOOK_LOCK_TIMEOUT seconds for
+# it: long enough for a switch of the follower, which holds the lock through
+# a window manager restart, to finish even on a loaded machine, and bounded
+# for a holder that is stuck. The follower waits LOOK_SWITCH_LOCK_TIMEOUT
+# seconds, and looks again if the lock stayed taken.
+LOOK_LOCK_TIMEOUT=30
+# shellcheck disable=SC2034 # the style follower uses it
+LOOK_SWITCH_LOCK_TIMEOUT=3
+LOOK_LOCK_BUSY=75 # status when the lock stayed taken; the command didn't run
+
+look_lock_file() {
+    echo "${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/regolith-look.lock"
+}
+
+# set_look_lock_prefix [<seconds>]: set LOOK_LOCK_PREFIX to the words that run
+# a command holding the look lock, waiting for it at most <seconds>
+# (LOOK_LOCK_TIMEOUT); empty when there can be no lock (no flock, no lock
+# file), so that the command then runs without it
+# shellcheck disable=SC2120 # the follower passes <seconds>
+set_look_lock_prefix() {
+    local lock wait=${1:-$LOOK_LOCK_TIMEOUT}
+    lock=$(look_lock_file)
+    LOOK_LOCK_PREFIX=()
+    if command -v flock >/dev/null 2>&1 && mkdir -p "${lock%/*}" 2>/dev/null \
+       && { : >> "$lock"; } 2>/dev/null; then
+        LOOK_LOCK_PREFIX=(flock -o -E "$LOOK_LOCK_BUSY" -w "$wait" "$lock")
+    fi
+}
+
+# with_look_lock <command...>: run the command holding the look lock
+with_look_lock() {
+    set_look_lock_prefix
+    "${LOOK_LOCK_PREFIX[@]}" "$@"
+}
+
+# The follower of the style runs next to the window manager, started by the
+# session script just before it and stopped when it returns (or the script
+# ends), so it lives as long as the window manager. It also ends by itself
+# when the session script is gone.
+STYLE_FOLLOWER_PID=""
+
+start_style_follower() {
+    [ -x "$REGOLITH_LOOK" ] || return 0
+    "$REGOLITH_LOOK" --follow-style "$$" &
+    STYLE_FOLLOWER_PID=$!
+    trap stop_style_follower EXIT
+}
+
+stop_style_follower() {
+    [ -n "$STYLE_FOLLOWER_PID" ] || return 0
+    kill "$STYLE_FOLLOWER_PID" 2>/dev/null || :
+    wait "$STYLE_FOLLOWER_PID" 2>/dev/null || :
+    STYLE_FOLLOWER_PID=""
 }

@@ -43,6 +43,7 @@ if [ -n "${NOTIFY_SOCKET-}" ]; then
 fi
 
 gdm3_xrdb_fixup     # Remove when https://bugs.launchpad.net/ubuntu/+source/gdm3/+bug/1955850 is fixed
+apply_style_pair    # With a light/dark look pair, the look for the current style
 reload_i3_resources # system resources, ~/.Xdefaults, ~/.Xresources, the look and the Regolith Xresources, as 'regolith-look refresh' does
 
 # UPDATE_FLAG_DIR is in the user's directory, so a custom XDG_CONFIG_HOME has its own.
@@ -57,7 +58,9 @@ apply_font_desktop_settings
 
 resolve_default_config_file
 echo "Regolith is launching i3 with $I3_CONFIG_FILE"
+start_style_follower # Follows the light/dark style while i3 runs
 i3 -c "$I3_CONFIG_FILE"
+stop_style_follower
 
 # Run the user's post-logout script. In a systemd-managed session,
 # regolith-post-logout.service runs it when the session ends: logging out
