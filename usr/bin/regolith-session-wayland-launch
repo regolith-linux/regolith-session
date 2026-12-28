@@ -30,6 +30,13 @@ esac
 source /usr/lib/regolith/regolith-session-common.sh
 use_regolith_settings
 
+# GNOME's control centre installs an entry named Settings, like Regolith's
+# own. While both would be listed, everything this session starts lists
+# GNOME's as "GNOME Settings" (the same entry under another name).
+if data_dirs=$(/usr/bin/python3 /usr/lib/regolith/regolith-rename-gnome-settings "$SESSION_TYPE"); then
+    export XDG_DATA_DIRS="$data_dirs"
+fi
+
 if [ -f /etc/os-release ]; then
     # shellcheck disable=SC1091
     source /etc/os-release
