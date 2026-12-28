@@ -38,7 +38,8 @@ use_regolith_settings # Regolith's own dconf settings, apart from plain GNOME's
 clear_wm_sockets    # SWAYSOCK and I3SOCK of an earlier session
 # regolith-x11.service starts after gsd-xsettings, so that i3 and i3bar find
 # the Xft.dpi it publishes, at the display scale, when they start
-if [ -n "${NOTIFY_SOCKET-}" ]; then
+# A standalone session starts gsd-xsettings itself, also before i3.
+if [ -n "${NOTIFY_SOCKET-}" ] || [ "${REGOLITH_SESSION_MODE-}" = standalone ]; then
     wait_for_xsettings
 fi
 

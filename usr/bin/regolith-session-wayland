@@ -10,8 +10,11 @@ load_session_environment sway
 # Check if NOTIFY_SOCKET is available. This is used as a
 # test to see if the session uses systemd
 if [ -z "${NOTIFY_SOCKET-}" ]; then
-  # Start trawl daemon manually
-  trawld&
+  # Start trawl daemon manually. A standalone session has started it already
+  # (regolith-session-standalone).
+  if [ "${REGOLITH_SESSION_MODE-}" != standalone ]; then
+    trawld&
+  fi
 
   # Register with gnome-session so that it does not kill the whole session thinking it is dead.
   # When this fails (AlreadyRegistered, when gnome-session starts us again),

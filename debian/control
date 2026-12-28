@@ -100,9 +100,12 @@ Package: regolith-session-common
 Architecture: any
 Depends: ${misc:Depends},
     cpp,
+    dbus-bin,
+    dbus-daemon,
     dconf-cli,
     dconf-gsettings-backend,
     fontconfig,
+    gir1.2-glib-2.0,
     gir1.2-pango-1.0,
     libglib2.0-bin,
     python3,
