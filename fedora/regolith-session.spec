@@ -96,10 +96,12 @@ necessary to start a Regolith sway session.
 Summary:        Common files for regolith X11 session
 %{?systemd_requires}
 Requires:       cpp
+Requires:       dbus-tools
+Requires:       dbus-daemon
 Requires:       dconf
 Requires:       fontconfig
-Requires:       pango
 Requires:       glib2
+Requires:       pango
 Requires:       python3
 Requires:       python3-gobject
 Requires:       regolith-resource-loader
@@ -194,7 +196,10 @@ rm -f %{_localstatedir}/lib/rpm-state/regolith-session-user-preset.old
 /usr/bin/regolith-diagnostic
 /usr/bin/regolith-look
 /usr/lib/regolith/regolith-look-font
+/usr/lib/regolith/regolith-session-bus-bridge
 /usr/lib/regolith/regolith-session-common.sh
+/usr/lib/regolith/regolith-session-quit
+/usr/lib/regolith/regolith-session-standalone
 /usr/lib/regolith/regolith-xres-cpp
 /usr/lib/systemd/user-preset/80-regolith-session.preset
 /usr/lib/systemd/user/regolith-post-logout.service
