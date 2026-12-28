@@ -100,6 +100,7 @@ Requires:       dconf
 Requires:       fontconfig
 Requires:       pango
 Requires:       glib2
+Requires:       procps-ng
 Requires:       python3
 Requires:       python3-gobject
 Requires:       regolith-resource-loader
