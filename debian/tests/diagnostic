@@ -61,6 +61,12 @@ if [ -e "$tmp/i3.log" ]; then
 else
     echo "ok: wayland: does not run i3"
 fi
+# The system, the installed Regolith packages (this test depends on
+# regolith-session-common) and where they come from
+has wayland "--- Distribution"
+has wayland "--- Regolith packages"
+has wayland "regolith-session-common "
+has wayland "--- Regolith package sources"
 
 run x11
 has x11 "--- i3"
